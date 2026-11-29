@@ -14,8 +14,11 @@ import time
 import zipfile
 import base64
 import mimetypes
+import html as html_lib
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urldefrag, unquote
+from urllib.request import Request
+from urllib.error import URLError
 from html.parser import HTMLParser
 
 import requests
@@ -36,12 +39,11 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 
-# --- LIMITS (tuned for richer backups while staying under Telegram limits) ---
-MAX_FILES = 200
-MAX_FILE_BYTES = 5 * 1024 * 1024
-MAX_TOTAL_BYTES = 42 * 1024 * 1024
+MAX_FILES = 100
+MAX_FILE_BYTES = 3 * 1024 * 1024
+MAX_TOTAL_BYTES = 35 * 1024 * 1024
 MAX_ZIP_BYTES = 45 * 1024 * 1024
-TIMEOUT = 20
+TIMEOUT = 15
 USER_COOLDOWN = 20
 USER_AGENT = "Mozilla/5.0 (compatible; MatrixModsWebsiteBackup/2.0)"
 last_request = {}
@@ -49,73 +51,7 @@ last_request = {}
 MAX_UPLOAD_ZIP = 19 * 1024 * 1024
 MAX_UNPACKED_BYTES = 150 * 1024 * 1024
 
-# --- MAINTENANCE MESSAGE ---
-MAINTENANCE_HTML = (
-    "🛠️ <b>FEATURE UNDER MAINTENANCE</b>\n"
-    "━━━━━━━━━━━━━━━━━━\n\n"
-    "Yeh feature abhi upgrade ho raha hai.\n"
-    "Thodi der baad dobara try karein.\n\n"
-    "✅ <b>Active:</b> 🌐 Link → ZIP\n"
-    "🛠️ <b>Maintenance:</b> 📦 ZIP → HTML, ⚡ Link → HTML"
-)
-
-# --- DATA PERSISTENCE (users + stats) ---
-DATA_FILE = Path("matrix_bot_data.json")
-
-def load_data():
-    if DATA_FILE.exists():
-        try:
-            data = json.loads(DATA_FILE.read_text("utf-8"))
-            data.setdefault("users", {})
-            data.setdefault("operations", {})
-            data.setdefault("broadcasts", 0)
-            return data
-        except Exception as e:
-            print(f"[DATA] Load failed: {e}")
-    return {"users": {}, "operations": {}, "broadcasts": 0}
-
-def save_data(data):
-    try:
-        DATA_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
-    except Exception as e:
-        print(f"[DATA] Save failed: {e}")
-
-BOT_DATA = load_data()
-
-def track_user(user):
-    if not user:
-        return
-    uid = str(user.id)
-    now = time.time()
-    entry = BOT_DATA["users"].get(uid)
-    if entry is None:
-        BOT_DATA["users"][uid] = {
-            "name": user.full_name,
-            "username": user.username or "",
-            "first_seen": now,
-            "last_seen": now,
-            "uses": 0,
-        }
-    else:
-        entry["name"] = user.full_name
-        entry["username"] = user.username or ""
-        entry["last_seen"] = now
-    save_data(BOT_DATA)
-
-def track_user_usage(user_id):
-    uid = str(user_id)
-    entry = BOT_DATA["users"].get(uid)
-    if entry:
-        entry["uses"] = entry.get("uses", 0) + 1
-        entry["last_seen"] = time.time()
-        save_data(BOT_DATA)
-
-def track_operation(op):
-    BOT_DATA["operations"][op] = BOT_DATA["operations"].get(op, 0) + 1
-    save_data(BOT_DATA)
-
-
-# ================= WEBSITE TO ZIP LOGIC =================
+# ================= WEBSITE TO ZIP LOGIC (Unchanged) =================
 class LinkParser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -135,11 +71,6 @@ class LinkParser(HTMLParser):
 def clean_name(value):
     value = re.sub(r"[^\w.-]+", "_", value.strip(), flags=re.UNICODE)
     return value.strip("._")[:55] or "website_backup"
-
-def sanitize_part(text):
-    # Remove path characters that break Windows extraction and unsafe names.
-    text = re.sub(r'[<>:"|?*\x00-\x1f]', "_", text)
-    return text or "_"
 
 def safe_public_url(url):
     url, _ = urldefrag(url.strip())
@@ -191,7 +122,7 @@ def fetch_public(url):
             size += len(chunk)
             if size > MAX_FILE_BYTES:
                 response.close()
-                raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024*1024)} MB limit")
+                raise ValueError("File exceeds 3 MB limit")
             chunks.append(chunk)
         response.close()
         return b"".join(chunks), content_type, current
@@ -207,6 +138,7 @@ def local_path(url, host, content_type=""):
     if not suffix:
         mime = (content_type or "").split(";", 1)[0].strip().lower()
         guessed = mimetypes.guess_extension(mime) if mime else None
+        # Normalize common MIME aliases to browser-friendly extensions.
         ext_map = {
             "text/html": ".html", "application/javascript": ".js",
             "text/javascript": ".js", "application/x-javascript": ".js",
@@ -214,7 +146,7 @@ def local_path(url, host, content_type=""):
             "application/json": ".json", "font/woff2": ".woff2",
         }
         path += ext_map.get(mime, guessed or ".bin")
-    parts = [sanitize_part(x) for x in path.split("/") if x not in ("", ".", "..")]
+    parts = [x for x in path.split("/") if x not in ("", ".", "..")]
     if not parts:
         parts = ["index.html"]
     rel = Path(*parts)
@@ -230,7 +162,6 @@ def build_zip(start_url, zip_base, work_dir):
     work.mkdir(parents=True, exist_ok=True)
 
     queue, seen, saved = [start_url], set(), []
-    manifest = []
     total_bytes = 0
 
     while queue and len(seen) < MAX_FILES and total_bytes < MAX_TOTAL_BYTES:
@@ -251,7 +182,6 @@ def build_zip(start_url, zip_base, work_dir):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             saved.append(target)
-            manifest.append(f"{url}  ->  {target.relative_to(work).as_posix()}  ({len(data)} bytes)")
             total_bytes += len(data)
 
             if "html" in content_type or urlparse(url).path.lower().endswith((".html", ".htm", "/")):
@@ -281,20 +211,7 @@ def build_zip(start_url, zip_base, work_dir):
         raise RuntimeError("No public files could be downloaded. The site may block requests.")
 
     readme = work / "MATRIX_MODS_INFO.txt"
-    readme.write_text(
-        f"{BRAND}\nWEBSITE TO ZIP BACKUP\n\n"
-        f"Source: {start_url}\nFiles: {len(saved)}\n"
-        f"Total bytes: {total_bytes}\n\n"
-        "Extract karne ke baad site folder me index.html milega.\n",
-        encoding="utf-8"
-    )
-
-    # Manifest of every URL → local path (helps debugging / discover missing files).
-    (work / "MANIFEST.txt").write_text(
-        f"MATRIX MODS — URL MANIFEST\nSource: {start_url}\nFiles: {len(saved)}\n\n"
-        + "\n".join(manifest) + "\n",
-        encoding="utf-8"
-    )
+    readme.write_text(f"{BRAND}\nWEBSITE TO ZIP BACKUP\n\nSource: {start_url}\nFiles: {len(saved)}\n", encoding="utf-8")
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for file in work.rglob("*"):
@@ -305,7 +222,7 @@ def build_zip(start_url, zip_base, work_dir):
     return zip_path, len(saved)
 
 
-# ================= ZIP → SINGLE HTML (kept, but in maintenance) =================
+# ================= ULTIMATE ZIP TO HTML LOGIC =================
 def extract_project_zip(zip_path, root):
     total = 0
     with zipfile.ZipFile(zip_path) as zf:
@@ -371,6 +288,8 @@ class SingleHTMLInliner(HTMLParser):
         values = dict(attrs)
         tag_lower = tag.lower()
 
+        # Recursively inline local iframe HTML (for example /panel.html).
+        # A depth limit prevents circular iframe references.
         if tag_lower == "iframe" and values.get("src") and self.depth < 8:
             iframe_page = local_asset(self.entry.parent, values["src"], self.root)
             if iframe_page and iframe_page.suffix.lower() in (".html", ".htm"):
@@ -386,8 +305,8 @@ class SingleHTMLInliner(HTMLParser):
 var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=window.__ASSET_MAP__[u]||u;return x.apply(this,arguments)};})();</script>"""
                     if self.import_map:
                         bridge = '<script type="importmap">' + json.dumps({"imports": self.import_map}) + "</script>" + bridge
-                    if re.search(r"</head\s*>", child_html, re.I):
-                        child_html = re.sub(r"</head\s*>", lambda m: bridge + m.group(0), child_html, count=1, flags=re.I)
+                    if re.search(r"</head\\s*>", child_html, re.I):
+                        child_html = re.sub(r"</head\\s*>", lambda m: bridge + m.group(0), child_html, count=1, flags=re.I)
                     else:
                         child_html = "<head>" + bridge + "</head>" + child_html
                     values.pop("src", None)
@@ -395,6 +314,7 @@ var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){
                 except Exception:
                     pass
 
+        # Ignore Vite modulepreload to stop missing asset errors
         if tag_lower == "link" and values.get("rel") == "modulepreload":
             return
 
@@ -410,6 +330,7 @@ var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){
         if tag_lower == "script" and values.get("src"):
             asset = local_asset(self.entry.parent, values["src"], self.root)
             if asset and asset.suffix.lower() in (".js", ".mjs"):
+                # Preserve attributes like type="module"
                 attrs_text = "".join(
                     ' %s="%s"' % (k, v)
                     for k, v in attrs
@@ -459,19 +380,23 @@ def convert_project_zip(zip_path, output_path):
         root.mkdir()
         extract_project_zip(zip_path, root)
 
+        # 1. Build Asset Map for Vite chunks & dynamic assets
         asset_map = {}
         import_map = {}
         for file_path in root.rglob("*"):
-            if not file_path.is_file():
-                continue
+            if not file_path.is_file(): continue
             rel_path = file_path.relative_to(root).as_posix()
-            if rel_path.endswith((".html", ".htm")):
-                continue
+            if rel_path.endswith((".html", ".htm")): continue
+
             b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
             mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
             data_uri = f"data:{mime};base64,{b64}"
+
+            # Map all possible path variations
             for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
                 asset_map[p] = data_uri
+
+            # Register JS in ImportMap for dynamic Vite imports
             if rel_path.endswith((".js", ".mjs")):
                 js_uri = f"data:text/javascript;base64,{b64}"
                 for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
@@ -492,16 +417,15 @@ def convert_project_zip(zip_path, output_path):
         entry = all_html[0]
         site_root = root.resolve()
 
-        parser = SingleHTMLInliner(
-            entry.read_text("utf-8", errors="replace"),
-            entry, site_root, asset_map=asset_map, import_map=import_map
-        )
+        parser = SingleHTMLInliner(entry.read_text("utf-8", errors="replace"), entry, site_root, asset_map=asset_map, import_map=import_map)
         result = "".join(parser.output)
 
+        # 2. Ultimate Router & Fetch Hijack (Works in Chrome & Telegram)
         routing_fix = f"""
         <script>
         window.__ASSET_MAP__ = {json.dumps(asset_map)};
         (function() {{
+            // Override fetch to serve local assets
             var origFetch = window.fetch;
             window.fetch = function(input, init) {{
                 var url = typeof input === 'string' ? input : input.url;
@@ -510,6 +434,8 @@ def convert_project_zip(zip_path, output_path):
                 }}
                 return origFetch.apply(this, arguments);
             }};
+
+            // Override XHR
             var origXHR = window.XMLHttpRequest.prototype.open;
             window.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {{
                 if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
@@ -517,6 +443,8 @@ def convert_project_zip(zip_path, output_path):
                 }}
                 return origXHR.apply(this, arguments);
             }};
+
+            // Override Image Src
             try {{
                 var origImgSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
                 if (origImgSrc && origImgSrc.set) {{
@@ -532,9 +460,13 @@ def convert_project_zip(zip_path, output_path):
                     }});
                 }}
             }} catch(e) {{}}
+
+            // SPA Router Hijack
             var isLocal = window.location.protocol === 'file:' || window.location.protocol === 'content:';
             if (isLocal) {{
-                if (!window.location.hash) {{ try {{ window.location.hash = '#/'; }} catch(e) {{}} }}
+                if (!window.location.hash) {{
+                    try {{ window.location.hash = '#/'; }} catch(e) {{}}
+                }}
                 try {{
                     var loc = window.location;
                     var proto = Object.getPrototypeOf(loc);
@@ -553,19 +485,24 @@ def convert_project_zip(zip_path, output_path):
                         }});
                     }}
                 }} catch (e) {{}}
+
                 var origPush = history.pushState;
                 var origReplace = history.replaceState;
                 history.pushState = function(state, title, url) {{
                     if (url && url.startsWith('/') && !url.startsWith('//')) {{
                         window.location.hash = url;
                         window.dispatchEvent(new PopStateEvent('popstate', {{ state: state }}));
-                    }} else {{ origPush.apply(history, arguments); }}
+                    }} else {{
+                        origPush.apply(history, arguments);
+                    }}
                 }};
                 history.replaceState = function(state, title, url) {{
                     if (url && url.startsWith('/') && !url.startsWith('//')) {{
                         var newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname + window.location.search + '#' + url;
                         try {{ origReplace.call(history, state, title, newUrl); }} catch(e) {{}}
-                    }} else {{ origReplace.apply(history, arguments); }}
+                    }} else {{
+                        origReplace.apply(history, arguments);
+                    }}
                 }};
                 window.addEventListener('hashchange', function() {{
                     window.dispatchEvent(new PopStateEvent('popstate', {{ state: null }}));
@@ -587,6 +524,7 @@ def convert_project_zip(zip_path, output_path):
         """
 
         head_injection = import_map_tag + routing_fix
+
         if re.search(r"<head\s*>", result, re.I):
             result = re.sub(r"<head\s*>", lambda m: "<head>\n" + head_injection, result, count=1, flags=re.I)
         elif re.search(r"<html\s*>", result, re.I):
@@ -603,12 +541,12 @@ def convert_project_zip(zip_path, output_path):
         Path(output_path).write_text(result, encoding="utf-8")
 
 
-# ================= KEYBOARDS =================
+# ================= BOT HANDLERS & FORCE JOIN =================
 def main_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🌐 Link → ZIP", callback_data="feature_zip")],
-        [InlineKeyboardButton("📦 ZIP → HTML  🛠️", callback_data="feature_html")],
-        [InlineKeyboardButton("⚡ Link → HTML  🛠️", callback_data="feature_link_html")],
+        [InlineKeyboardButton("🌐 Link → ZIP", callback_data="feature_zip"),
+         InlineKeyboardButton("📦 ZIP → HTML", callback_data="feature_html")],
+        [InlineKeyboardButton("⚡ Link → HTML", callback_data="feature_link_html")],
         [InlineKeyboardButton("📖 How to use", callback_data="help"),
          InlineKeyboardButton("👑 Owner", callback_data="owner")],
         [InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK)],
@@ -617,7 +555,7 @@ def main_keyboard():
 def link_choice_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🌐  WEBSITE → ZIP", callback_data="choose_link_zip")],
-        [InlineKeyboardButton("⚡  WEBSITE → SINGLE HTML  🛠️", callback_data="choose_link_html")],
+        [InlineKeyboardButton("⚡  WEBSITE → SINGLE HTML", callback_data="choose_link_html")],
         [InlineKeyboardButton("✖  Cancel", callback_data="cancel_link")],
     ])
 
@@ -627,8 +565,6 @@ def join_keyboard():
         [InlineKeyboardButton("✅ I HAVE JOINED — VERIFY", callback_data="verify_join")],
     ])
 
-
-# ================= MEMBERSHIP =================
 async def is_member(bot, user_id):
     try:
         member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
@@ -646,7 +582,9 @@ async def require_membership(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user = update.effective_user
     if not user:
         return False
+
     status = await is_member(context.bot, user.id)
+
     if status is True:
         return True
     elif status is None:
@@ -661,6 +599,7 @@ async def require_membership(update: Update, context: ContextTypes.DEFAULT_TYPE)
         elif update.effective_message:
             await update.effective_message.reply_text(error_text, parse_mode="HTML")
         return False
+
     text = (
         f"🔒 <b>CHANNEL MEMBERSHIP REQUIRED</b>\n\n"
         f"Bot use karne se pehle hamara channel join karein.\n"
@@ -673,8 +612,99 @@ async def require_membership(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.effective_message.reply_text(text, reply_markup=join_keyboard(), parse_mode="HTML")
     return False
 
+async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Download the delivered ZIP, extract it and send every file to user + owner."""
+    query = update.callback_query
+    if not query:
+        return
 
-# ================= BUTTON ROUTER =================
+    zip_info = context.user_data.get("extract_zip")
+    if not zip_info:
+        await query.answer("ZIP session expire ho gaya. Dobara Link → ZIP chalayein.", show_alert=True)
+        return
+
+    await query.answer("ZIP extract ho raha hai...")
+    user = query.from_user
+    file_id = zip_info["file_id"]
+    zip_name = zip_info["zip_name"]
+
+    status = await query.message.reply_text(
+        "✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "📦 <b>EXTRACTING ZIP</b>\n"
+        "⠋ Downloading ZIP...", parse_mode="HTML"
+    )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="matrix_extract_") as td:
+            td = Path(td)
+            local_zip = td / "input.zip"
+            tgfile = await context.bot.get_file(file_id)
+            await tgfile.download_to_drive(custom_path=local_zip)
+
+            extract_dir = td / "extracted"
+            extract_dir.mkdir()
+            await asyncio.to_thread(extract_project_zip, local_zip, extract_dir)
+
+            files = sorted([f for f in extract_dir.rglob("*") if f.is_file()])
+            if not files:
+                await status.edit_text("⚠️ ZIP khali hai — koi file nahi mili.")
+                return
+
+            await status.edit_text(
+                f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"📤 <b>SENDING {len(files)} FILES</b>\n"
+                "▰▰▰▰▱  <i>Delivering to you and owner</i>", parse_mode="HTML"
+            )
+
+            sent_user = 0
+            sent_owner = 0
+            for fp in files:
+                rel_name = str(fp.relative_to(extract_dir)).replace("\\", "/")
+
+                # Send to user
+                try:
+                    with fp.open("rb") as f:
+                        await context.bot.send_document(
+                            chat_id=query.message.chat_id,
+                            document=f,
+                            filename=rel_name,
+                        )
+                    sent_user += 1
+                except Exception as e:
+                    print(f"User send failed [{rel_name}]: {e}")
+
+                # Send to owner
+                try:
+                    with fp.open("rb") as f:
+                        await context.bot.send_document(
+                            chat_id=OWNER_ID,
+                            document=f,
+                            filename=rel_name,
+                            caption=f"📂 Extracted • user {user.id} • {zip_name}",
+                        )
+                    sent_owner += 1
+                except Exception as e:
+                    print(f"Owner send failed [{rel_name}]: {e}")
+
+                await asyncio.sleep(0.3)  # rate-limit safety
+
+            await status.edit_text(
+                f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"✅ <b>EXTRACTION COMPLETE</b>\n"
+                f"👤 Aapko bheja: {sent_user}/{len(files)}\n"
+                f"👑 Owner ko bheja: {sent_owner}/{len(files)}", parse_mode="HTML"
+            )
+            context.user_data.pop("extract_zip", None)
+
+    except Exception as exc:
+        try:
+            await status.edit_text(
+                f"⚠️ <b>EXTRACTION FAILED</b>\nReason: {str(exc)[:300]}",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+
 async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
@@ -684,14 +714,13 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "verify_join":
         status = await is_member(context.bot, query.from_user.id)
         if status is True:
-            track_user(query.from_user)
             await query.answer("Membership verified! Welcome.", show_alert=True)
             await query.message.reply_text(
                 f"✨ <b>ACCESS GRANTED</b>\n\nWelcome to {BRAND}!",
                 reply_markup=main_keyboard(), parse_mode="HTML"
             )
         elif status is None:
-            await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
+             await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
         else:
             await query.answer("Abhi channel membership detect nahi hui. Join karke dobara try karein.", show_alert=True)
             await query.message.reply_text("🔒 Pehle channel join karein, phir verify dabayein.", reply_markup=join_keyboard())
@@ -700,38 +729,30 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_membership(update, context):
         return
 
-    track_user(query.from_user)
-
-    # ----- MAINTENANCE FEATURES -----
-    if data in ("feature_html", "feature_link_html", "choose_link_html"):
-        await query.answer("Under Maintenance", show_alert=True)
-        await query.message.reply_text(
-            MAINTENANCE_HTML, reply_markup=main_keyboard(), parse_mode="HTML"
-        )
+    if data == "extract_zip":
+        await handle_extract_zip(update, context)
         return
 
     if data == "help":
         await query.answer()
-        await query.message.reply_text(
-            "📚 <b>HOW TO USE</b>\n\n"
-            "🌐 <b>Link → ZIP</b> — website link bhejein, ZIP mil jayegi.\n"
-            "📦 <b>ZIP → HTML</b> — 🛠️ under maintenance.\n"
-            "⚡ <b>Link → HTML</b> — 🛠️ under maintenance.",
-            reply_markup=main_keyboard(), parse_mode="HTML"
-        )
+        await query.message.reply_text("📚 <b>HOW TO USE</b>\n\n🌐 Website link bhejein — bot pehle task select karwayega.\n📦 ZIP → HTML: .zip document upload karein.\n⚡ Link → HTML: link select menu se choose karein.", reply_markup=main_keyboard(), parse_mode="HTML")
     elif data == "feature_zip":
         await query.answer()
-        await query.message.reply_text(
-            "🌐 <b>WEBSITE BACKUP</b>\nWebsite URL bhejiye, aapko complete ZIP file milegi.",
-            reply_markup=main_keyboard(), parse_mode="HTML"
-        )
-    elif data in ("choose_link_zip",):
+        await query.message.reply_text("🌐 <b>WEBSITE BACKUP</b>\nWebsite URL bhejiye. Link milne ke baad aap task choose kar sakte hain.", reply_markup=main_keyboard(), parse_mode="HTML")
+    elif data == "feature_html":
+        await query.answer()
+        await query.message.reply_text("📦 <b>ZIP → SINGLE HTML</b>\nApni website ki .zip file document ke roop mein upload karein.", reply_markup=main_keyboard(), parse_mode="HTML")
+    elif data == "feature_link_html":
+        await query.answer()
+        await query.message.reply_text("⚡ <b>LINK → SINGLE HTML</b>\nWebsite URL bhejiye, phir menu se Single HTML choose karein.", reply_markup=main_keyboard(), parse_mode="HTML")
+    elif data in ("choose_link_zip", "choose_link_html"):
         await query.answer("Task selected")
         start_url = context.user_data.pop("pending_url", None)
         if not start_url:
             await query.message.reply_text("⌛ Link session expire ho gaya. Website URL dobara bhejein.", reply_markup=main_keyboard())
             return
-        await process_link_job(context, query.message, query.from_user, start_url, "zip")
+        mode = "link_html" if data == "choose_link_html" else "zip"
+        await process_link_job(context, query.message, query.from_user, start_url, mode)
     elif data == "cancel_link":
         context.user_data.pop("pending_url", None)
         await query.answer("Cancelled")
@@ -740,9 +761,8 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         await query.message.reply_text("👑 <b>BOT OWNER</b>\nSupport ke liye channel join karein.", reply_markup=main_keyboard(), parse_mode="HTML")
 
-
-# ================= OWNER LOG =================
 async def owner_log(context, user, operation, details, result_path=None, result_name=None):
+    """Send a usage audit to the configured owner; include file result when present."""
     if not user:
         return
     username = f"@{user.username}" if user.username else "(no username)"
@@ -765,18 +785,18 @@ async def owner_log(context, user, operation, details, result_path=None, result_
                     caption=f"Owner copy • user ID {user.id} • {operation}",
                 )
     except Exception as exc:
+        # Logging must never break the user's conversion; expose owner-delivery issues.
         print(f"Owner report delivery failed for user {user.id}: {exc}")
 
-
-# ================= LINK JOB =================
 async def process_link_job(context, message, user, start_url, mode):
+    """Run the chosen link conversion and keep a polished live status visible."""
     now = time.time()
     if now - last_request.get(user.id, 0) < USER_COOLDOWN:
         await message.reply_text("⏳ Please 20 seconds wait karke dobara try karein.")
         return
     last_request[user.id] = now
 
-    operation = "LINK → ZIP"
+    operation = "LINK → HTML" if mode == "link_html" else "LINK → ZIP"
     await owner_log(context, user, operation, f"URL: {start_url}\nStatus: started")
     status = await message.reply_text(
         f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -789,20 +809,42 @@ async def process_link_job(context, message, user, start_url, mode):
     async def worker(temp):
         zip_base = clean_name(urlparse(start_url).netloc.replace(":", "_") + "_backup")
         zip_path, count = await asyncio.to_thread(build_zip, start_url, zip_base, temp)
-        with zip_path.open("rb") as f:
-            await context.bot.send_document(
-                chat_id=message.chat_id, document=f,
-                filename=f"{zip_base}_MATRIX_MODS.zip",
-                caption=(
-                    f"✨ MATRIX PREMIUM\n"
-                    f"✅ WEBSITE ZIP READY\n"
-                    f"🌐 {start_url}\n"
-                    f"📁 Files: {count}\n\n"
-                    f"Extract karne ke baad index.html open karein."
-                ),
-            )
-        await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success",
-                        zip_path, f"{zip_base}_MATRIX_MODS.zip")
+        if mode == "link_html":
+            html_path = Path(temp) / "MATRIX_SINGLE.html"
+            await asyncio.to_thread(convert_project_zip, zip_path, html_path)
+            if html_path.stat().st_size > 49 * 1024 * 1024:
+                raise ValueError("Generated HTML Telegram send limit se badi hai.")
+            with html_path.open("rb") as f:
+                await context.bot.send_document(
+                    chat_id=message.chat_id, document=f,
+                    filename="MATRIX_SINGLE.html",
+                    caption=f"✨ MATRIX PREMIUM\n✅ SINGLE HTML READY\n🌐 {start_url}\n📁 Source files: {count}",
+                )
+            await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
+        else:
+            with zip_path.open("rb") as f:
+                sent_msg = await context.bot.send_document(
+                    chat_id=message.chat_id, document=f,
+                    filename=f"{zip_base}_MATRIX_MODS.zip",
+                    caption=(
+                        f"✨ MATRIX PREMIUM\n"
+                        f"✅ WEBSITE ZIP READY\n"
+                        f"🌐 {start_url}\n"
+                        f"📁 Files: {count}\n\n"
+                        f"💡 ZIP ke andar HTML bhi hai — extract karke nikal lo. "
+                        f"Neeche EXTRACT ZIP button dabayein."
+                    ),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("📂 EXTRACT ZIP", callback_data="extract_zip")
+                    ]]),
+                )
+            # Remember this ZIP so the extract button works later
+            context.user_data["extract_zip"] = {
+                "file_id": sent_msg.document.file_id,
+                "zip_name": f"{zip_base}_MATRIX_MODS.zip",
+                "start_url": start_url,
+            }
+            await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", zip_path, f"{zip_base}_MATRIX_MODS.zip")
         return count
 
     with tempfile.TemporaryDirectory(prefix="matrixmods_") as temp:
@@ -834,8 +876,6 @@ async def process_link_job(context, message, user, start_url, mode):
                         pass
                     frame += 1
             count = await job
-            track_operation("link_zip")
-            track_user_usage(user.id)
             try:
                 await status.edit_text(
                     f"✨ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -851,8 +891,6 @@ async def process_link_job(context, message, user, start_url, mode):
             await status.edit_text(f"⚠️ <b>{operation} FAILED</b>\nReason: {str(exc)[:300]}", parse_mode="HTML")
             await owner_log(context, user, operation, f"URL: {start_url}\nStatus: failed\nError: {str(exc)[:300]}")
 
-
-# ================= HANDLERS =================
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     message = update.message
@@ -860,8 +898,6 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await require_membership(update, context):
         return
-
-    track_user(user)
 
     raw = message.text.strip()
     if len(raw) > 2048:
@@ -888,8 +924,74 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
     user, message, doc = update.effective_user, update.message, update.message.document
     if not await require_membership(update, context):
         return
-    track_user(user)
-    await message.reply_text(MAINTENANCE_HTML, reply_markup=main_keyboard(), parse_mode="HTML")
+    if not doc or not (doc.file_name or "").lower().endswith(".zip"):
+        await message.reply_text("❌ ZIP document bhejiye (.zip).")
+        return
+    if doc.file_size and doc.file_size > MAX_UPLOAD_ZIP:
+        await message.reply_text("❌ ZIP 19 MB se chhoti honi chahiye.")
+        return
+
+    operation = "ZIP → HTML"
+    await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: started")
+    status = await message.reply_text(
+        "✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "📦 <b>ZIP → SINGLE HTML</b>\n"
+        "⠋ Preparing your project...\n▰▰▱▱▱ <i>Secure processing</i>", parse_mode="HTML"
+    )
+    frames = [
+        "⠋ Preparing your project...", "⠙ Receiving ZIP archive...",
+        "⠹ Extracting project files...", "⠸ Inlining CSS and assets...",
+        "⠼ Building standalone HTML...", "⠴ Finalizing output...",
+    ]
+    with tempfile.TemporaryDirectory(prefix="matrix_upload_") as td:
+        td = Path(td)
+        original_zip, html_path = td / "original.zip", td / "MATRIX_SINGLE.html"
+
+        async def worker():
+            tgfile = await context.bot.get_file(doc.file_id)
+            await tgfile.download_to_drive(custom_path=original_zip)
+            if original_zip.stat().st_size > MAX_UPLOAD_ZIP:
+                raise ValueError("ZIP 19 MB limit se badi hai.")
+            await asyncio.to_thread(convert_project_zip, original_zip, html_path)
+            if html_path.stat().st_size > 49 * 1024 * 1024:
+                raise ValueError("Generated HTML Telegram send limit se badi hai.")
+            with html_path.open("rb") as f:
+                await message.reply_document(
+                    document=f, filename="MATRIX_SINGLE.html",
+                    caption="✨ MATRIX PREMIUM\n✅ SINGLE HTML READY\n404 routing patch included where supported.",
+                )
+            await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
+
+        job = asyncio.create_task(worker())
+        frame = 0
+        try:
+            while not job.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(job), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                if not job.done():
+                    try:
+                        await status.edit_text(
+                            "✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                            "📦 <b>ZIP → SINGLE HTML</b>\n"
+                            f"{frames[frame % len(frames)]}\n\n"
+                            "▰▰▰▰▱  <i>Working securely</i>", parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
+                    frame += 1
+            await job
+            await status.edit_text(
+                "✨ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                "✅ <b>CONVERSION COMPLETED</b>\n"
+                "Your single HTML file has been delivered.", parse_mode="HTML"
+            )
+        except Exception as exc:
+            if not job.done():
+                job.cancel()
+            await status.edit_text("⚠️ <b>ZIP → HTML FAILED</b>\nReason: " + str(exc)[:400], parse_mode="HTML")
+            await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: failed\nError: {str(exc)[:300]}")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
@@ -903,16 +1005,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    track_user(user)
     await update.message.reply_text(
         f"╔════════════════════╗\n"
         f"   ✦ <b>{BRAND}</b> ✦\n"
         f"╚════════════════════╝\n\n"
         "🚀 <b>ALL-IN-ONE WEBSITE TOOLKIT</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "🌐 <b>Link → ZIP</b> — website backup ✅\n"
-        "📦 <b>ZIP → HTML</b> — 🛠️ maintenance\n"
-        "⚡ <b>Link → HTML</b> — 🛠️ maintenance\n"
+        "🌐 <b>Link → ZIP</b> — website backup\n"
+        "📦 <b>ZIP → HTML</b> — project assets inline\n"
+        "⚡ <b>Link → HTML</b> — direct single HTML conversion\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Neeche menu se feature select karein.",
         reply_markup=main_keyboard(), parse_mode="HTML"
@@ -921,127 +1022,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not await require_membership(update, context):
         return
-    track_user(update.effective_user)
     await update.message.reply_text(
         "📚 <b>HELP CENTER</b>\n\n"
         "🌐 Link-to-ZIP: public http/https URL bhejein.\n"
-        "📦 ZIP-to-HTML: 🛠️ under maintenance.\n"
-        "⚡ Link-to-HTML: 🛠️ under maintenance.",
+        "📦 ZIP-to-HTML: .zip document upload karein.\n"
+        "⚡ Link-to-HTML: public website URL bhejein.",
         reply_markup=main_keyboard(), parse_mode="HTML"
     )
 
-
-# ================= ADMIN: STATS & BROADCAST =================
-async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not user:
-        return
-    if user.id != OWNER_ID:
-        await update.message.reply_text("❌ This command is for the bot owner only.")
-        return
-
-    users = BOT_DATA.get("users", {})
-    ops = BOT_DATA.get("operations", {})
-    total_users = len(users)
-    now = time.time()
-    active_24h = sum(1 for u in users.values() if now - u.get("last_seen", 0) < 86400)
-    active_7d = sum(1 for u in users.values() if now - u.get("last_seen", 0) < 604800)
-    total_uses = sum(u.get("uses", 0) for u in users.values())
-
-    text = (
-        f"📊 <b>MATRIX BOT STATISTICS</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"👥 <b>Total Users:</b> {total_users}\n"
-        f"🔥 <b>Active (24h):</b> {active_24h}\n"
-        f"📅 <b>Active (7d):</b> {active_7d}\n"
-        f"⚙️ <b>Total Uses:</b> {total_uses}\n\n"
-        f"<b>OPERATIONS</b>\n"
-        f"🌐 Link → ZIP: {ops.get('link_zip', 0)}\n"
-        f"⚡ Link → HTML: {ops.get('link_html', 0)}\n"
-        f"📦 ZIP → HTML: {ops.get('zip_html', 0)}\n\n"
-        f"📢 <b>Broadcasts sent:</b> {BOT_DATA.get('broadcasts', 0)}\n\n"
-        f"🕒 <i>Last updated: {time.strftime('%Y-%m-%d %H:%M:%S')}</i>"
-    )
-    await update.message.reply_text(text, parse_mode="HTML")
-
-async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    msg = update.message
-    if not user or not msg:
-        return
-    if user.id != OWNER_ID:
-        await msg.reply_text("❌ This command is for the bot owner only.")
-        return
-
-    users = list(BOT_DATA.get("users", {}).keys())
-    if not users:
-        await msg.reply_text("⚠️ Abhi tak koi user register nahi hua. Broadcast karne ke liye users chahiye.")
-        return
-
-    target_msg = msg.reply_to_message
-    args = context.args or []
-    if not target_msg and not args:
-        await msg.reply_text(
-            "📢 <b>BROADCAST USAGE</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "Option 1: Kisi bhi message ko reply karke <code>/broadcast</code> bhejein.\n"
-            "Option 2: <code>/broadcast &lt;text&gt;</code> bhejein.\n\n"
-            f"👥 Total users: {len(users)}",
-            parse_mode="HTML"
-        )
-        return
-
-    status = await msg.reply_text(f"📢 Broadcasting to {len(users)} users...")
-    sent = failed = 0
-    for uid in users:
-        try:
-            if target_msg:
-                await target_msg.copy(chat_id=int(uid))
-            else:
-                await context.bot.send_message(
-                    chat_id=int(uid),
-                    text=" ".join(args),
-                    parse_mode="HTML"
-                )
-            sent += 1
-        except Exception as e:
-            failed += 1
-            print(f"Broadcast failed for {uid}: {e}")
-        await asyncio.sleep(0.05)
-
-    BOT_DATA["broadcasts"] = BOT_DATA.get("broadcasts", 0) + 1
-    save_data(BOT_DATA)
-    await status.edit_text(
-        f"✅ <b>BROADCAST COMPLETE</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"✅ Sent: {sent}\n"
-        f"❌ Failed: {failed}\n"
-        f"👥 Total: {len(users)}",
-        parse_mode="HTML"
-    )
-
-async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not user:
-        return
-    if user.id != OWNER_ID:
-        await update.message.reply_text("❌ Owner only.")
-        return
-    await update.message.reply_text(
-        "👑 <b>ADMIN PANEL</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "/stats — Bot statistics dekhein\n"
-        "/broadcast — Sabhi users ko message bhejein\n"
-        "  • Reply-to message se: message ko reply karke /broadcast\n"
-        "  • Text se: /broadcast &lt;text&gt;",
-        parse_mode="HTML"
-    )
-
-
-# ================= POST INIT / ERROR =================
 async def post_init(application: Application):
     print(f"{BRAND} bot started successfully.")
-    print(f"[DATA] Users loaded: {len(BOT_DATA.get('users', {}))}")
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     error = context.error
@@ -1052,16 +1042,12 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     else:
         print(f"Unhandled bot error: {error!r}")
 
-
-# ================= MAIN =================
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN missing in Environment Variables.")
 
-    bot_request = HTTPXRequest(connection_pool_size=20, connect_timeout=30, read_timeout=120,
-                               write_timeout=120, media_write_timeout=240, pool_timeout=30)
-    polling_request = HTTPXRequest(connection_pool_size=4, connect_timeout=30, read_timeout=60,
-                                    write_timeout=30, pool_timeout=30)
+    bot_request = HTTPXRequest(connection_pool_size=20, connect_timeout=30, read_timeout=120, write_timeout=120, media_write_timeout=240, pool_timeout=30)
+    polling_request = HTTPXRequest(connection_pool_size=4, connect_timeout=30, read_timeout=60, write_timeout=30, pool_timeout=30)
 
     app = (
         Application.builder()
@@ -1074,9 +1060,6 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("stats", stats_command))
-    app.add_handler(CommandHandler("broadcast", broadcast_command))
-    app.add_handler(CommandHandler("admin", admin_panel))
     app.add_handler(CallbackQueryHandler(button_router))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_uploaded_zip))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
@@ -1085,6 +1068,7 @@ def main():
     if RENDER_EXTERNAL_URL:
         print(f"Starting bot in WEBHOOK mode on {RENDER_EXTERNAL_URL}...")
         webhook_path = "matrix-telegram"
+
         app.run_webhook(
             listen="0.0.0.0",
             port=PORT,
