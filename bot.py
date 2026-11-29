@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # 𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈 — Ultimate Website-to-ZIP & ZIP-to-HTML Bot
-# Clean build: JS + CSS + HTML ko simple inline karke single HTML banata hai.
-# Koi routing patch, koi fetch hijack, koi import map, koi extra script nahi.
+# Clean + working build: HTML + CSS + JS sab inline hote hain,
+# aur Vite/React ke dynamic JS chunks + CSS bhi load hote hain.
 
 import asyncio
 import ipaddress
@@ -221,12 +221,9 @@ def build_zip(start_url, zip_base, work_dir):
     return zip_path, len(saved)
 
 
-# ================= ZIP → SINGLE HTML (SIMPLE MERGE) =================
-# Sirf teen kaam karta hai:
-#   1. <link rel=stylesheet href=...>  →  <style> ... </style>
-#   2. <script src=...>                →  <script> ... </script>
-#   3. <iframe src=page.html>          →  <iframe srcdoc="..."> (recursive)
-# Baaki koi extra script, koi import map, koi routing patch NAHI.
+# ================= ZIP → SINGLE HTML =================
+# Rule: HTML + CSS + JS sab inline, sab use ho. Images/fonts/chunks-only excluded.
+# Runtime bridge sirf itna: import map + fetch/XHR override (Vite ke liye zaroori).
 
 def extract_project_zip(zip_path, root):
     total = 0
@@ -261,7 +258,7 @@ def local_asset(base_dir, value, root):
     return path if path.is_file() and (path == root or root in path.parents) else None
 
 def inline_css_imports(css, css_path, root, seen=None):
-    """Sirf @import 'x.css' ko merge karta hai. url(...) ko chhedta nahi."""
+    """@import 'x.css' ko merge karta hai. url(...) ko chhedta nahi."""
     seen = seen or set()
     import_re = re.compile(r"""@import\s+(?:url\()?["']?([^"')\s;]+)["']?\)?\s*;""", re.I)
     def replace_import(match):
@@ -273,24 +270,17 @@ def inline_css_imports(css, css_path, root, seen=None):
     return import_re.sub(replace_import, css)
 
 class SimpleHTMLMerger(HTMLParser):
-    """HTML + CSS + JS ko simply ek file mein merge karta hai."""
     def __init__(self, source, entry, root, depth=0):
         super().__init__(convert_charrefs=False)
         self.entry, self.root, self.output = entry, root, []
         self.depth = depth
         self.feed(source)
 
-    def _attr_str(self, attrs):
-        return "".join(
-            (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
-            if v is not None else " " + k for k, v in attrs
-        )
-
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         tag_lower = tag.lower()
 
-        # --- 1. <link rel="stylesheet">  →  inline <style> ---
+        # <link rel="stylesheet"> → inline <style>
         if tag_lower == "link":
             rel = values.get("rel", "").lower()
             href_val = values.get("href", "")
@@ -302,10 +292,10 @@ class SimpleHTMLMerger(HTMLParser):
                     )
                     self.output.append("<style>\n" + css + "\n</style>")
                 return
-            # doosre link tags (icon/preload/manifest/font) drop
+            # icon/preload/manifest/font — drop
             return
 
-        # --- 2. <script src="...js">  →  inline <script> ---
+        # <script src="...js"> → inline <script>
         if tag_lower == "script" and values.get("src"):
             asset = local_asset(self.entry.parent, values["src"], self.root)
             if asset and asset.suffix.lower() in (".js", ".mjs"):
@@ -320,7 +310,7 @@ class SimpleHTMLMerger(HTMLParser):
                 self.output.append("<script%s>\n%s\n</script>" % (js_attrs, js_text))
             return
 
-        # --- 3. <iframe src="page.html">  →  srcdoc recursively ---
+        # <iframe src="page.html"> → srcdoc (recursive)
         if tag_lower == "iframe" and values.get("src") and self.depth < 8:
             page = local_asset(self.entry.parent, values["src"], self.root)
             if page and page.suffix.lower() in (".html", ".htm"):
@@ -334,7 +324,7 @@ class SimpleHTMLMerger(HTMLParser):
                 except Exception:
                     pass
 
-        # Images / media hata do — sirf JS + CSS + HTML rakhna hai
+        # Pictures / media ke src hata do — sirf code chahiye
         MEDIA_SRC_ATTRS = {
             "img": ("src", "srcset"),
             "video": ("src", "poster"),
@@ -349,8 +339,11 @@ class SimpleHTMLMerger(HTMLParser):
         if tag_lower == "input" and values.get("type", "").lower() == "image":
             values.pop("src", None)
 
-        new_attrs = [(k, v) for k, v in attrs if k in values]
-        self.output.append("<%s%s>" % (tag, self._attr_str(new_attrs)))
+        attrs_text = "".join(
+            (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
+            if v is not None else " " + k for k, v in values.items()
+        )
+        self.output.append("<%s%s>" % (tag, attrs_text))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -367,6 +360,32 @@ def convert_project_zip(zip_path, output_path):
         root.mkdir()
         extract_project_zip(zip_path, root)
 
+        # --- Asset map: sirf JS/CSS (koi image / font nahi) ---
+        asset_map = {}
+        import_map = {}
+        for file_path in root.rglob("*"):
+            if not file_path.is_file():
+                continue
+            ext = file_path.suffix.lower()
+            if ext in (".html", ".htm"):
+                continue
+            rel_path = file_path.relative_to(root).as_posix()
+            variants = [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]
+            try:
+                raw = file_path.read_bytes()
+            except Exception:
+                continue
+            if ext in (".js", ".mjs"):
+                uri = "data:text/javascript;base64," + base64.b64encode(raw).decode("ascii")
+                for p in variants:
+                    asset_map[p] = uri
+                    import_map[p] = uri
+            elif ext == ".css":
+                uri = "data:text/css;base64," + base64.b64encode(raw).decode("ascii")
+                for p in variants:
+                    asset_map[p] = uri
+
+        # --- Entry HTML ---
         all_html = list(root.rglob("*.html")) + list(root.rglob("*.htm"))
         if not all_html:
             raise ValueError("ZIP mein koi HTML page nahi mila.")
@@ -381,10 +400,40 @@ def convert_project_zip(zip_path, output_path):
         site_root = root.resolve()
 
         merger = SimpleHTMLMerger(
-            entry.read_text("utf-8", errors="replace"),
-            entry, site_root,
+            entry.read_text("utf-8", errors="replace"), entry, site_root,
         )
         result = "".join(merger.output)
+
+        # --- Minimal runtime bridge (JS/CSS chunks ke liye zaroori) ---
+        bridge_parts = []
+        if import_map:
+            bridge_parts.append(
+                '<script type="importmap">' + json.dumps({"imports": import_map}) + '</script>'
+            )
+        if asset_map:
+            bridge_parts.append(
+                '<script>window.__MM_ASSETS__=' + json.dumps(asset_map) + ';'
+                '(function(){'
+                'var f=window.fetch;'
+                'window.fetch=function(i,o){'
+                'var u=typeof i==="string"?i:i.url;'
+                'if(window.__MM_ASSETS__[u])return f.call(this,window.__MM_ASSETS__[u],o);'
+                'return f.apply(this,arguments)};'
+                'var x=XMLHttpRequest.prototype.open;'
+                'XMLHttpRequest.prototype.open=function(m,u){'
+                'if(window.__MM_ASSETS__[u])arguments[1]=window.__MM_ASSETS__[u];'
+                'return x.apply(this,arguments)};'
+                '})();</script>'
+            )
+        bridge = "".join(bridge_parts)
+
+        if bridge:
+            if re.search(r"<head\s*>", result, re.I):
+                result = re.sub(r"<head\s*>", lambda m: "<head>\n" + bridge, result, count=1, flags=re.I)
+            elif re.search(r"<html\s*>", result, re.I):
+                result = re.sub(r"<html\s*>", lambda m: "<html>\n<head>" + bridge + "</head>", result, count=1, flags=re.I)
+            else:
+                result = bridge + result
 
         Path(output_path).write_text(result, encoding="utf-8")
 
@@ -665,7 +714,7 @@ async def process_link_job(context, message, user, start_url, mode):
                         f"✅ SINGLE HTML READY\n"
                         f"🌐 {start_url}\n"
                         f"📁 Source files: {count}\n"
-                        f"🧩 Clean merge: HTML + CSS + JS"
+                        f"🧩 Full HTML + CSS + JS inline"
                     ),
                 )
             await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -808,7 +857,7 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
                     caption=(
                         "✨ MATRIX PREMIUM\n"
                         "✅ SINGLE HTML READY\n"
-                        "🧩 Clean merge: HTML + CSS + JS"
+                        "🧩 Full HTML + CSS + JS inline"
                     ),
                 )
             await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
