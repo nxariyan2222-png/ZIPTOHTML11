@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈 — Ultimate Website-to-ZIP & ZIP-to-HTML Bot
-# Features: 100% Offline Single HTML (Deep JS bundling, CSS Fonts embedding, Image stripping)
+# Features: Vite Chunks Support, React Router Fix, Full Asset Inlining.
 
 import asyncio
 import ipaddress
@@ -14,8 +14,11 @@ import time
 import zipfile
 import base64
 import mimetypes
+import html as html_lib
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urldefrag, unquote
+from urllib.request import Request
+from urllib.error import URLError
 from html.parser import HTMLParser
 
 import requests
@@ -27,6 +30,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 
 BRAND = "𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈"
 
+# --- ENVIRONMENT VARIABLES ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "8959111543"))
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "-1003636772569"))
@@ -35,11 +39,11 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 
-MAX_FILES = 200
-MAX_FILE_BYTES = 5 * 1024 * 1024
-MAX_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_FILES = 100
+MAX_FILE_BYTES = 3 * 1024 * 1024
+MAX_TOTAL_BYTES = 35 * 1024 * 1024
 MAX_ZIP_BYTES = 45 * 1024 * 1024
-TIMEOUT = 20
+TIMEOUT = 15
 USER_COOLDOWN = 20
 USER_AGENT = "Mozilla/5.0 (compatible; MatrixModsWebsiteBackup/2.0)"
 last_request = {}
@@ -47,96 +51,108 @@ last_request = {}
 MAX_UPLOAD_ZIP = 19 * 1024 * 1024
 MAX_UNPACKED_BYTES = 150 * 1024 * 1024
 
-TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-IMAGE_EXTS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
-    ".avif", ".tiff", ".tif", ".heic", ".heif", ".jfif", ".svg"
-}
-
-# ================= WEBSITE TO ZIP =================
+# ================= WEBSITE TO ZIP LOGIC (Unchanged) =================
 class LinkParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.links = []
+
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         for key in ("href", "src", "poster"):
-            if a.get(key): self.links.append(a[key])
+            if a.get(key):
+                self.links.append(a[key])
         if a.get("srcset"):
             for part in a["srcset"].split(","):
-                c = part.strip().split()
-                if c: self.links.append(c[0])
+                candidate = part.strip().split()
+                if candidate:
+                    self.links.append(candidate[0])
 
-def clean_name(v):
-    v = re.sub(r"[^\w.-]+", "_", v.strip(), flags=re.UNICODE)
-    return v.strip("._")[:55] or "website_backup"
+def clean_name(value):
+    value = re.sub(r"[^\w.-]+", "_", value.strip(), flags=re.UNICODE)
+    return value.strip("._")[:55] or "website_backup"
 
 def safe_public_url(url):
     url, _ = urldefrag(url.strip())
     p = urlparse(url)
-    if p.scheme not in ("http", "https") or not p.hostname: return None
-    if p.username or p.password: return None
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return None
+    if p.username or p.password:
+        return None
     try:
         port = p.port
-        if port and not (1 <= port <= 65535): return None
+        if port and not (1 <= port <= 65535):
+            return None
         host = p.hostname.encode("idna").decode("ascii")
-        addrs = socket.getaddrinfo(host, port or (443 if p.scheme == "https" else 80))
-        if not addrs: return None
-        for item in addrs:
+        addresses = socket.getaddrinfo(host, port or (443 if p.scheme == "https" else 80))
+        if not addresses:
+            return None
+        for item in addresses:
             ip = ipaddress.ip_address(item[4][0])
-            if not ip.is_global: return None
+            if not ip.is_global:
+                return None
     except Exception:
         return None
     return p.geturl()
 
 def fetch_public(url):
-    s = requests.Session()
-    cur = url
+    session = requests.Session()
+    current = url
     for _ in range(5):
-        cur = safe_public_url(cur)
-        if not cur: raise ValueError("Blocked unsafe URL")
-        r = s.get(cur, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT, stream=True, allow_redirects=False)
-        if r.is_redirect or r.is_permanent_redirect:
-            loc = r.headers.get("Location")
-            r.close()
-            if not loc: raise ValueError("Bad redirect")
-            cur = urljoin(cur, loc)
+        current = safe_public_url(current)
+        if not current:
+            raise ValueError("Blocked unsafe or non-public URL")
+        response = session.get(
+            current, headers={"User-Agent": USER_AGENT},
+            timeout=TIMEOUT, stream=True, allow_redirects=False
+        )
+        if response.is_redirect or response.is_permanent_redirect:
+            location = response.headers.get("Location")
+            response.close()
+            if not location:
+                raise ValueError("Invalid redirect")
+            current = urljoin(current, location)
             continue
-        r.raise_for_status()
-        ctype = r.headers.get("Content-Type", "").split(";")[0].lower()
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
         chunks, size = [], 0
-        for chunk in r.iter_content(65536):
-            if not chunk: continue
+        for chunk in response.iter_content(65536):
+            if not chunk:
+                continue
             size += len(chunk)
             if size > MAX_FILE_BYTES:
-                r.close()
-                raise ValueError("File too large")
+                response.close()
+                raise ValueError("File exceeds 3 MB limit")
             chunks.append(chunk)
-        r.close()
-        return b"".join(chunks), ctype, cur
+        response.close()
+        return b"".join(chunks), content_type, current
     raise ValueError("Too many redirects")
 
-def local_path(url, host, ctype=""):
+def local_path(url, host, content_type=""):
+    """Preserve real asset extensions; extensionless URLs use their MIME type."""
     p = urlparse(url)
     path = unquote(p.path or "/")
-    if path.endswith("/"): path += "index.html"
+    if path.endswith("/"):
+        path += "index.html"
     suffix = Path(path).suffix.lower()
     if not suffix:
-        mime = (ctype or "").split(";", 1)[0].strip().lower()
+        mime = (content_type or "").split(";", 1)[0].strip().lower()
         guessed = mimetypes.guess_extension(mime) if mime else None
+        # Normalize common MIME aliases to browser-friendly extensions.
         ext_map = {
             "text/html": ".html", "application/javascript": ".js",
-            "text/javascript": ".js", "text/css": ".css",
-            "application/json": ".json", "image/svg+xml": ".svg",
-            "font/woff2": ".woff2",
+            "text/javascript": ".js", "application/x-javascript": ".js",
+            "text/css": ".css", "image/svg+xml": ".svg",
+            "application/json": ".json", "font/woff2": ".woff2",
         }
         path += ext_map.get(mime, guessed or ".bin")
     parts = [x for x in path.split("/") if x not in ("", ".", "..")]
-    if not parts: parts = ["index.html"]
+    if not parts:
+        parts = ["index.html"]
     rel = Path(*parts)
     if p.query:
-        sfx = re.sub(r"\W+", "_", p.query)[:30]
-        rel = rel.with_name(rel.stem + "_" + sfx + rel.suffix)
+        suffix = re.sub(r"\W+", "_", p.query)[:30]
+        rel = rel.with_name(rel.stem + "_" + suffix + rel.suffix)
     return Path(clean_name(host)) / rel
 
 def build_zip(start_url, zip_base, work_dir):
@@ -146,357 +162,421 @@ def build_zip(start_url, zip_base, work_dir):
     work.mkdir(parents=True, exist_ok=True)
 
     queue, seen, saved = [start_url], set(), []
-    total = 0
-    while queue and len(seen) < MAX_FILES and total < MAX_TOTAL_BYTES:
+    total_bytes = 0
+
+    while queue and len(seen) < MAX_FILES and total_bytes < MAX_TOTAL_BYTES:
         url = queue.pop(0)
         url = safe_public_url(url)
-        if not url or url in seen: continue
-        if urlparse(url).netloc.lower() != host: continue
+        if not url or url in seen:
+            continue
+        if urlparse(url).netloc.lower() != host:
+            continue
         seen.add(url)
         try:
-            data, ctype, final = fetch_public(url)
-            if not final or urlparse(final).netloc.lower() != host: continue
-            if total + len(data) > MAX_TOTAL_BYTES: break
-            tgt = work / local_path(url, host, ctype)
-            tgt.parent.mkdir(parents=True, exist_ok=True)
-            tgt.write_bytes(data)
-            saved.append(tgt)
-            total += len(data)
-            if "html" in ctype or urlparse(url).path.lower().endswith((".html", ".htm", "/")):
-                lp = LinkParser()
-                lp.feed(data.decode("utf-8", errors="replace"))
-                for link in lp.links:
-                    ab = safe_public_url(urljoin(url, link))
-                    if ab and urlparse(ab).netloc.lower() == host and ab not in seen:
-                        queue.append(ab)
-            if "css" in ctype or urlparse(url).path.lower().endswith(".css"):
+            data, content_type, final_url = fetch_public(url)
+            if not final_url or urlparse(final_url).netloc.lower() != host:
+                continue
+            if total_bytes + len(data) > MAX_TOTAL_BYTES:
+                break
+            target = work / local_path(url, host, content_type)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            saved.append(target)
+            total_bytes += len(data)
+
+            if "html" in content_type or urlparse(url).path.lower().endswith((".html", ".htm", "/")):
+                parser = LinkParser()
+                parser.feed(data.decode("utf-8", errors="replace"))
+                for link in parser.links:
+                    absolute = safe_public_url(urljoin(url, link))
+                    if absolute and urlparse(absolute).netloc.lower() == host and absolute not in seen:
+                        queue.append(absolute)
+
+            if "css" in content_type or urlparse(url).path.lower().endswith(".css"):
                 css = data.decode("utf-8", errors="replace")
                 refs = re.findall(r"""url\(\s*['"]?([^'")]+)""", css, flags=re.I)
                 refs += re.findall(r"""@import\s+['"]([^'"]+)""", css, flags=re.I)
                 for ref in refs:
                     ref = ref.strip()
-                    if ref.startswith(("data:", "javascript:", "#")): continue
-                    ab = safe_public_url(urljoin(url, ref))
-                    if ab and urlparse(ab).netloc.lower() == host and ab not in seen:
-                        queue.append(ab)
+                    if ref.startswith(("data:", "javascript:", "#")):
+                        continue
+                    absolute = safe_public_url(urljoin(url, ref))
+                    if absolute and urlparse(absolute).netloc.lower() == host and absolute not in seen:
+                        queue.append(absolute)
         except Exception:
             continue
         time.sleep(0.03)
 
-    if not saved: raise RuntimeError("No files could be downloaded.")
-    
+    if not saved:
+        raise RuntimeError("No public files could be downloaded. The site may block requests.")
+
     readme = work / "MATRIX_MODS_INFO.txt"
-    readme.write_text(f"{BRAND}\nSource: {start_url}\nFiles: {len(saved)}\n", encoding="utf-8")
+    readme.write_text(f"{BRAND}\nWEBSITE TO ZIP BACKUP\n\nSource: {start_url}\nFiles: {len(saved)}\n", encoding="utf-8")
     
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in work.rglob("*"):
-            if f.is_file(): zf.write(f, f.relative_to(work))
-            
-    if zip_path.stat().st_size > MAX_ZIP_BYTES: raise RuntimeError("ZIP too large.")
+        for file in work.rglob("*"):
+            if file.is_file():
+                zf.write(file, file.relative_to(work))
+    if zip_path.stat().st_size > MAX_ZIP_BYTES:
+        raise RuntimeError("ZIP is too large for Telegram (45 MB limit).")
     return zip_path, len(saved)
 
 
-# ================= ZIP → SINGLE HTML (ULTIMATE BUNDLER) =================
+# ================= ULTIMATE ZIP TO HTML LOGIC =================
 def extract_project_zip(zip_path, root):
     total = 0
     with zipfile.ZipFile(zip_path) as zf:
-        if len(zf.infolist()) > 5000: raise ValueError("Too many files.")
+        if len(zf.infolist()) > 5000:
+            raise ValueError("ZIP mein 5000 se zyada files hain.")
         for item in zf.infolist():
-            tgt = (root / item.filename.replace("\\", "/")).resolve()
-            if tgt != root.resolve() and root.resolve() not in tgt.parents:
-                raise ValueError("Unsafe path.")
+            target = (root / item.filename.replace("\\", "/")).resolve()
+            if target != root.resolve() and root.resolve() not in target.parents:
+                raise ValueError("ZIP mein unsafe path mila.")
             total += item.file_size
-            if total > MAX_UNPACKED_BYTES: raise ValueError("Extracted too large.")
+            if total > MAX_UNPACKED_BYTES:
+                raise ValueError("Extracted ZIP 150 MB se badi hai.")
             if item.is_dir():
-                tgt.mkdir(parents=True, exist_ok=True)
+                target.mkdir(parents=True, exist_ok=True)
             else:
-                tgt.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(item) as s, tgt.open("wb") as d:
-                    shutil.copyfileobj(s, d)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(item) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
 
+def is_image_asset(path, content_type=""):
+    mime = (content_type or mimetypes.guess_type(str(path))[0] or "").split(";", 1)[0].lower()
+    return mime.startswith("image/") or Path(path).suffix.lower() in {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+        ".avif", ".apng", ".tif", ".tiff"
+}
 
-# --- JS Bundler ---
-class JSModuleBundler:
-    def __init__(self, root):
-        self.root = root
-        self.modules = {}  # rel_path -> data URI
-        self._process_all()
+def asset_data_uri(path):
+    mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+    if mime.startswith("image/") or is_image_asset(path):
+        return ""
+    return "data:%s;base64,%s" % (mime, base64.b64encode(path.read_bytes()).decode("ascii"))
 
-    def _process_all(self):
-        for fp in self.root.rglob("*"):
-            if not fp.is_file(): continue
-            if fp.suffix.lower() in (".js", ".mjs"):
-                rel = fp.relative_to(self.root).as_posix()
-                self.process(rel, set())
+def local_asset(base_dir, value, root):
+    value = (value or "").strip()
+    if not value or value.startswith(("#", "data:", "blob:", "http:", "https:", "//", "javascript:", "mailto:")):
+        return None
+    value = value.split("#", 1)[0].split("?", 1)[0]
+    decoded = unquote(value)
+    if decoded.startswith("/"):
+        decoded = decoded.lstrip("/")
+        path = (root / decoded).resolve()
+    else:
+        path = (base_dir / decoded).resolve()
+    return path if path.is_file() and (path == root or root in path.parents) else None
 
-    def process(self, rel_path, active):
-        if rel_path in self.modules: return self.modules[rel_path]
-        if rel_path in active: return None  # Circular dependency
+def inline_css_assets(css, css_path, root, seen=None):
+    seen = seen or set()
+    import_re = re.compile(r"""@import\s+(?:url\()?["']?([^"')\s;]+)["']?\)?\s*;""", re.I)
+    def replace_import(match):
+        asset = local_asset(css_path.parent, match.group(1), root)
+        if not asset or asset.suffix.lower() != ".css" or asset in seen:
+            return match.group(0)
+        seen.add(asset)
+        return inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, root, seen)
+    css = import_re.sub(replace_import, css)
+    url_re = re.compile(r"""url\(\s*(["']?)(.*?)\1\s*\)""", re.I)
+    def replace_url(match):
+        asset = local_asset(css_path.parent, match.group(2), root)
+        if asset and is_image_asset(asset):
+            return "none"
+        if asset:
+            data_uri = asset_data_uri(asset)
+            return "url('%s')" % data_uri if data_uri else "none"
+        return match.group(0)
+    css = url_re.sub(replace_url, css)
+    # Remove CSS image declarations that still point to external image URLs.
+    css = re.sub(r"(?i)(background(?:-image)?|list-style-image|border-image-source)\\s*:\\s*url\\([^)]*\\)\\s*;?", r"\\1: none;", css)
+    return css
 
-        active.add(rel_path)
-        fp = self.root / rel_path
-        try:
-            code = fp.read_text("utf-8", errors="replace")
-        except Exception:
-            active.remove(rel_path)
-            return None
-
-        def replace_import(match):
-            pre = match.group(1)
-            quote = match.group(2)
-            spec = match.group(3)
-            
-            if spec.startswith(("data:", "http:", "https:", "//", "blob:")):
-                return match.group(0)
-                
-            # Resolve relative path
-            if spec.startswith("./") or spec.startswith("../"):
-                current_dir = Path(rel_path).parent
-                target_path = (current_dir / spec).as_posix()
-                # Normalize path
-                parts = []
-                for p in target_path.split("/"):
-                    if p == "..":
-                        if parts: parts.pop()
-                    elif p and p != ".":
-                        parts.append(p)
-                target_path = "/".join(parts)
-            else:
-                target_path = spec.lstrip("/")
-
-            # Try exact, .js, .mjs
-            found = None
-            for ext in ("", ".js", ".mjs"):
-                test_path = target_path + ext
-                if (self.root / test_path).is_file():
-                    found = test_path
-                    break
-
-            if not found:
-                return match.group(0)  # Leave as is if not found (e.g., npm package)
-
-            uri = self.process(found, active)
-            if not uri:
-                return match.group(0)
-            
-            return f"{pre}{quote}{uri}{quote}"
-
-        # Regex for imports
-        code = re.sub(r'(\bfrom\s*)(["\'])([^"\'\n]+)\2', replace_import, code)
-        code = re.sub(r'(\bimport\s+)(["\'])([^"\'\n]+)\2', replace_import, code)
-        code = re.sub(r'(\bimport\s*\(\s*)(["\'])([^"\'\n]+)\2', replace_import, code)
-        
-        # Replace import.meta.url to avoid crash
-        code = code.replace("import.meta.url", '"about:blank"')
-
-        b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
-        uri = f"data:text/javascript;base64,{b64}"
-        self.modules[rel_path] = uri
-        active.remove(rel_path)
-        return uri
-
-
-# --- HTML Processor ---
-class HTMLProcessor(HTMLParser):
-    def __init__(self, entry, root, bundler):
+class SingleHTMLInliner(HTMLParser):
+    def __init__(self, source, entry, root, depth=0, asset_map=None, import_map=None):
         super().__init__(convert_charrefs=False)
-        self.entry = entry
-        self.root = root
-        self.bundler = bundler
-        self.output = []
-        self.feed(entry.read_text("utf-8", errors="replace"))
-
-    def _resolve(self, spec):
-        if not spec or spec.startswith(("data:", "http:", "https:", "//", "blob:", "#")):
-            return None
-        clean = spec.split("?")[0].split("#")[0]
-        if not clean: return None
-        cand = (self.entry.parent / clean).resolve() if not clean.startswith("/") else (self.root / clean.lstrip("/")).resolve()
-        try:
-            cand.relative_to(self.root)
-        except ValueError:
-            return None
-        return cand if cand.is_file() else None
-
-    def _emit(self, tag, values):
-        parts = []
-        for k, v in values.items():
-            if v is None: parts.append(f" {k}")
-            else:
-                esc = (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-                parts.append(f' {k}="{esc}"')
-        self.output.append(f"<{tag}{''.join(parts)}>")
+        self.entry, self.root, self.output = entry, root, []
+        self.depth = depth
+        self.asset_map = asset_map or {}
+        self.import_map = import_map or {}
+        self.feed(source)
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
-        t = tag.lower()
+        tag_lower = tag.lower()
+        
+        # Recursively inline local iframe HTML (for example /panel.html).
+        # A depth limit prevents circular iframe references.
+        if tag_lower == "iframe" and values.get("src") and self.depth < 8:
+            iframe_page = local_asset(self.entry.parent, values["src"], self.root)
+            if iframe_page and iframe_page.suffix.lower() in (".html", ".htm"):
+                try:
+                    child = SingleHTMLInliner(
+                        iframe_page.read_text("utf-8", errors="replace"),
+                        iframe_page, self.root, self.depth + 1,
+                        self.asset_map, self.import_map,
+                    )
+                    child_html = "".join(child.output)
+                    bridge = "<script>window.__ASSET_MAP__=" + json.dumps(self.asset_map) + r""";
+(function(){var f=window.fetch;window.fetch=function(i,o){var u=typeof i==="string"?i:i.url;return f.call(this,window.__ASSET_MAP__[u]||u,o)};
+var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=window.__ASSET_MAP__[u]||u;return x.apply(this,arguments)};})();</script>"""
+                    if self.import_map:
+                        bridge = '<script type="importmap">' + json.dumps({"imports": self.import_map}) + "</script>" + bridge
+                    if re.search(r"</head\\s*>", child_html, re.I):
+                        child_html = re.sub(r"</head\\s*>", lambda m: bridge + m.group(0), child_html, count=1, flags=re.I)
+                    else:
+                        child_html = "<head>" + bridge + "</head>" + child_html
+                    values.pop("src", None)
+                    values["srcdoc"] = child_html
+                except Exception:
+                    pass
 
-        # 1. Stylesheets (Local)
-        if t == "link":
-            rel = (values.get("rel") or "").lower()
-            href = values.get("href") or ""
-            if "stylesheet" in rel and href and not href.startswith("http"):
-                target = self._resolve(href)
-                if target and target.suffix.lower() == ".css":
-                    try:
-                        css = target.read_text("utf-8", errors="replace")
-                        # Inline fonts and strip images in CSS
-                        css = re.sub(r"""url\(\s*(['"]?)([^)'"\n]+)\1\s*\)""", self._fix_css_url, css)
-                        self.output.append("<style>\n" + css + "\n</style>")
-                    except Exception: pass
+        # Ignore Vite modulepreload to stop missing asset errors
+        if tag_lower == "link" and values.get("rel") == "modulepreload":
+            return
+
+        if tag_lower == "link" and values.get("href"):
+            asset = local_asset(self.entry.parent, values["href"], self.root)
+            if asset and "stylesheet" in values.get("rel", "").lower() and asset.suffix.lower() == ".css":
+                css = inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, self.root)
+                self.output.append("<style>\n" + css + "\n</style>")
                 return
-            return  # Drop external CSS like Google Fonts for now (handled by network)
-
-        # 2. Scripts
-        if t == "script" and values.get("src"):
-            src = values["src"]
-            target = self._resolve(src)
-            if target:
-                rel = target.relative_to(self.root).as_posix()
-                uri = self.bundler.modules.get(rel)
-                if uri:
-                    values["src"] = uri
-                    is_module = (values.get("type") or "").lower() == "module"
-                    if is_module:
-                        # Keep type="module" so browser parses it as ESM
-                        pass
-                else:
-                    return  # Skip if bundler failed
-            else:
-                return  # Drop external scripts
-
-        # 3. Images/Media Strip
-        if t == "img":
-            values["src"] = TRANSPARENT_GIF
-            values.pop("srcset", None)
-        elif t == "source":
-            values.pop("src", None)
-            values.pop("srcset", None)
-        elif t in ("video", "audio", "embed"):
-            values.pop("src", None)
-            if t == "video" and values.get("poster"): values["poster"] = TRANSPARENT_GIF
-        elif t == "track":
-            values.pop("src", None)
-        elif t == "object":
-            values.pop("data", None)
-        elif t == "input" and (values.get("type") or "").lower() == "image":
-            values["src"] = TRANSPARENT_GIF
-
-        # 4. Inline style attributes
-        if "style" in values and "url(" in (values.get("style") or "").lower():
-            values["style"] = re.sub(r"""url\(\s*(['"]?)([^)'"\n]+)\1\s*\)""", self._fix_css_url, values["style"])
-
-        self._emit(t, values)
-
-    def _fix_css_url(self, match):
-        spec = match.group(2).strip()
-        if not spec or spec.startswith(("data:", "http:", "https:", "//", "#")):
-            return match.group(0)
-        target = self._resolve(spec)
-        if not target: return match.group(0)
-        
-        if target.suffix.lower() in IMAGE_EXTS:
-            return f'url("{TRANSPARENT_GIF}")'
-        
-        try:
-            mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
-            return f'url("data:{mime};base64,{b64}")'
-        except Exception:
-            return match.group(0)
+            if asset and "icon" in values.get("rel", "").lower():
+                if is_image_asset(asset):
+                    return
+                values["href"] = asset_data_uri(asset)
+                
+        if tag_lower == "script" and values.get("src"):
+            asset = local_asset(self.entry.parent, values["src"], self.root)
+            if asset and asset.suffix.lower() in (".js", ".mjs"):
+                # Preserve attributes like type="module"
+                attrs_text = "".join(
+                    ' %s="%s"' % (k, v)
+                    for k, v in attrs
+                    if k.lower() not in ("src", "defer", "async", "crossorigin", "integrity")
+                    and v is not None
+                )
+                js_text = asset.read_text("utf-8", errors="replace")
+                js_text = re.sub(r"</script", r"<\\/script", js_text, flags=re.I)
+                self.output.append("<script%s>\n%s\n</script>" % (attrs_text, js_text))
+                return
+                
+        for attr in ("src", "poster"):
+            if values.get(attr):
+                asset = local_asset(self.entry.parent, values[attr], self.root)
+                if asset:
+                    if is_image_asset(asset):
+                        values.pop(attr, None)
+                    else:
+                        data_uri = asset_data_uri(asset)
+                        if data_uri:
+                            values[attr] = data_uri
+                        else:
+                            values.pop(attr, None)
+                    
+        if values.get("srcset"):
+            candidates = []
+            for part in values["srcset"].split(","):
+                bits = part.strip().split()
+                if bits:
+                    asset = local_asset(self.entry.parent, bits[0], self.root)
+                    if asset and is_image_asset(asset):
+                        continue
+                    if asset:
+                        data_uri = asset_data_uri(asset)
+                        if data_uri:
+                            bits[0] = data_uri
+                    candidates.append(" ".join(bits))
+            values["srcset"] = ", ".join(candidates)
+            
+        attrs_text = "".join(
+            (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
+            if v is not None else " " + k for k, v in values.items()
+        )
+        self.output.append("<%s%s>" % (tag, attrs_text))
 
     def handle_startendtag(self, tag, attrs):
+        if tag.lower() in ("img", "source"):
+            return
         self.handle_starttag(tag, attrs)
-        self.output.append(f"</{tag}>")
-    def handle_endtag(self, tag): self.output.append(f"</{tag}>")
+        if tag.lower() not in ("img", "source"):
+            self.output.append("</%s>" % tag)
+    def handle_endtag(self, tag):
+        if tag.lower() not in ("img", "source"):
+            self.output.append("</%s>" % tag)
     def handle_data(self, data): self.output.append(data)
-    def handle_entityref(self, n): self.output.append(f"&{n};")
-    def handle_charref(self, n): self.output.append(f"&#{n};")
-    def handle_comment(self, d): self.output.append(f"<!--{d}-->")
-
-
-def build_runtime_bridge():
-    """SPA Router patch + fallback for file:// environments"""
-    return """
-<script>
-(function(){
-  var loc = location;
-  if (loc.protocol === 'file:' || loc.protocol === 'content:') {
-    if (!loc.hash) { try { history.replaceState(null, '', loc.pathname + loc.search + '#/'); } catch(e){} }
-    var op = history.pushState.bind(history);
-    var orp = history.replaceState.bind(history);
-    history.pushState = function(s, t, u) {
-      if (u && u.charAt(0) === '/' && u.charAt(1) !== '/') { loc.hash = u; window.dispatchEvent(new PopStateEvent('popstate', {state: s})); }
-      else { op(s, t, u); }
-    };
-    history.replaceState = function(s, t, u) {
-      if (u && u.charAt(0) === '/' && u.charAt(1) !== '/') { try { orp(s, t, loc.pathname + loc.search + '#' + u); } catch(e){} }
-      else { orp(s, t, u); }
-    };
-    try {
-      var proto = Object.getPrototypeOf(loc);
-      var dsc = Object.getOwnPropertyDescriptor(proto, 'pathname');
-      if (dsc && dsc.get) {
-        Object.defineProperty(proto, 'pathname', {
-          configurable: true,
-          get: function() {
-            var h = loc.hash;
-            if (h && h.charAt(0) === '#') { var p = h.substring(1); return p.charAt(0) === '/' ? p : '/' + p; }
-            return '/';
-          }
-        });
-      }
-    } catch(e){}
-    window.addEventListener('hashchange', function(){ window.dispatchEvent(new PopStateEvent('popstate', {state: null})); });
-    document.addEventListener('click', function(e) {
-      var a = e.target.closest && e.target.closest('a');
-      if (!a) return;
-      var h = a.getAttribute('href');
-      if (h && h.charAt(0) === '/' && h.charAt(1) !== '/') { e.preventDefault(); loc.hash = h; }
-    }, true);
-  }
-})();
-</script>
-"""
+    def handle_entityref(self, name): self.output.append("&%s;" % name)
+    def handle_charref(self, name): self.output.append("&#%s;" % name)
+    def handle_comment(self, data): self.output.append("<!--%s-->" % data)
 
 def convert_project_zip(zip_path, output_path):
     with tempfile.TemporaryDirectory(prefix="matrix_html_") as td:
         root = Path(td) / "project"
         root.mkdir()
         extract_project_zip(zip_path, root)
-        root = root.resolve()
+        
+        # 1. Build Asset Map for Vite chunks & dynamic assets
+        asset_map = {}
+        import_map = {}
+        for file_path in root.rglob("*"):
+            if not file_path.is_file(): continue
+            rel_path = file_path.relative_to(root).as_posix()
+            if rel_path.endswith((".html", ".htm")): continue
+            
+            b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
+            mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+            data_uri = f"data:{mime};base64,{b64}"
+            
+            # Map all possible path variations
+            for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
+                asset_map[p] = data_uri
+                
+            # Register JS in ImportMap for dynamic Vite imports
+            if rel_path.endswith((".js", ".mjs")):
+                js_uri = f"data:text/javascript;base64,{b64}"
+                for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
+                    import_map[p] = js_uri
+                    
+        import_map_tag = f'<script type="importmap">\n{json.dumps({"imports": import_map})}\n</script>\n' if import_map else ""
 
         all_html = list(root.rglob("*.html")) + list(root.rglob("*.htm"))
-        if not all_html: raise ValueError("ZIP mein HTML nahi mila.")
-
-        def rank(p):
+        if not all_html:
+            raise ValueError("ZIP mein koi HTML page nahi mila.")
+            
+        def entry_rank(p):
             n = p.name.lower()
-            pr = 0 if n == "index.html" else 1 if n == "index.htm" else 2 if n == "main.html" else 3
-            return (pr, len(p.relative_to(root).parts), str(p).lower())
-
-        all_html.sort(key=rank)
+            priority = 0 if n == "index.html" else 1 if n == "index.htm" else 2 if n == "main.html" else 3
+            return (priority, len(p.relative_to(root).parts), str(p).lower())
+            
+        all_html.sort(key=entry_rank)
         entry = all_html[0]
-
-        # 1. Bundle JS
-        bundler = JSModuleBundler(root)
+        site_root = root.resolve()
         
-        # 2. Process HTML
-        proc = HTMLProcessor(entry, root, bundler)
-        html = "".join(proc.output)
+        parser = SingleHTMLInliner(entry.read_text("utf-8", errors="replace"), entry, site_root, asset_map=asset_map, import_map=import_map)
+        result = "".join(parser.output)
+        
+        # 2. Ultimate Router & Fetch Hijack (Works in Chrome & Telegram)
+        routing_fix = f"""
+        <script>
+        window.__ASSET_MAP__ = {json.dumps(asset_map)};
+        (function() {{
+            // Override fetch to serve local assets
+            var origFetch = window.fetch;
+            window.fetch = function(input, init) {{
+                var url = typeof input === 'string' ? input : input.url;
+                if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
+                    return origFetch(window.__ASSET_MAP__[url], init);
+                }}
+                return origFetch.apply(this, arguments);
+            }};
+            
+            // Override XHR
+            var origXHR = window.XMLHttpRequest.prototype.open;
+            window.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {{
+                if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
+                    arguments[1] = window.__ASSET_MAP__[url];
+                }}
+                return origXHR.apply(this, arguments);
+            }};
 
-        # 3. Inject Router Patch at top of <head>
-        bridge = build_runtime_bridge()
-        if re.search(r"<head\s*>", html, re.I):
-            html = re.sub(r"<head\s*>", lambda m: m.group(0) + "\n" + bridge, html, count=1, flags=re.I)
-        elif re.search(r"<html\s*>", html, re.I):
-            html = re.sub(r"<html\s*>", lambda m: m.group(0) + "\n<head>" + bridge + "</head>", html, count=1, flags=re.I)
+            // Override Image Src
+            try {{
+                var origImgSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+                if (origImgSrc && origImgSrc.set) {{
+                    Object.defineProperty(HTMLImageElement.prototype, "src", {{
+                        set: function(val) {{
+                            if (window.__ASSET_MAP__ && window.__ASSET_MAP__[val]) {{
+                                origImgSrc.set.call(this, window.__ASSET_MAP__[val]);
+                            }} else {{
+                                origImgSrc.set.call(this, val);
+                            }}
+                        }},
+                        get: origImgSrc.get
+                    }});
+                }}
+            }} catch(e) {{}}
+
+            // SPA Router Hijack
+            var isLocal = window.location.protocol === 'file:' || window.location.protocol === 'content:';
+            if (isLocal) {{
+                if (!window.location.hash) {{
+                    try {{ window.location.hash = '#/'; }} catch(e) {{}}
+                }}
+                try {{
+                    var loc = window.location;
+                    var proto = Object.getPrototypeOf(loc);
+                    var pathnameDesc = Object.getOwnPropertyDescriptor(proto, 'pathname');
+                    if (pathnameDesc && pathnameDesc.get) {{
+                        Object.defineProperty(proto, 'pathname', {{
+                            configurable: true,
+                            get: function() {{
+                                var hash = window.location.hash;
+                                if (hash && hash.startsWith('#')) {{
+                                    var path = hash.substring(1);
+                                    return path.startsWith('/') ? path : '/' + path;
+                                }}
+                                return '/';
+                            }}
+                        }});
+                    }}
+                }} catch (e) {{}}
+
+                var origPush = history.pushState;
+                var origReplace = history.replaceState;
+                history.pushState = function(state, title, url) {{
+                    if (url && url.startsWith('/') && !url.startsWith('//')) {{
+                        window.location.hash = url;
+                        window.dispatchEvent(new PopStateEvent('popstate', {{ state: state }}));
+                    }} else {{
+                        origPush.apply(history, arguments);
+                    }}
+                }};
+                history.replaceState = function(state, title, url) {{
+                    if (url && url.startsWith('/') && !url.startsWith('//')) {{
+                        var newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname + window.location.search + '#' + url;
+                        try {{ origReplace.call(history, state, title, newUrl); }} catch(e) {{}}
+                    }} else {{
+                        origReplace.apply(history, arguments);
+                    }}
+                }};
+                window.addEventListener('hashchange', function() {{
+                    window.dispatchEvent(new PopStateEvent('popstate', {{ state: null }}));
+                }});
+                document.addEventListener('click', function(e) {{
+                    var a = e.target.closest('a');
+                    if (a) {{
+                        var href = a.getAttribute('href');
+                        if (href && href.startsWith('/') && !href.startsWith('//')) {{
+                            e.preventDefault();
+                            window.location.hash = href;
+                        }}
+                    }}
+                }}, true);
+            }}
+        }})();
+        </script>
+        <base href="./">
+        """
+        
+        head_injection = import_map_tag + routing_fix
+        
+        if re.search(r"<head\s*>", result, re.I):
+            result = re.sub(r"<head\s*>", lambda m: "<head>\n" + head_injection, result, count=1, flags=re.I)
+        elif re.search(r"<html\s*>", result, re.I):
+            result = re.sub(r"<html\s*>", lambda m: "<html>\n<head>\n" + head_injection + "</head>", result, count=1, flags=re.I)
         else:
-            html = bridge + html
+            result = head_injection + result
 
-        Path(output_path).write_text(html, encoding="utf-8")
+        marker = '<script>window.MATRIX_KEY = "MATRIX";</script>'
+        if re.search(r"</head\s*>", result, re.I):
+            result = re.sub(r"</head\s*>", lambda m: marker + "\n</head>", result, count=1, flags=re.I)
+        else:
+            result = marker + result
+            
+        Path(output_path).write_text(result, encoding="utf-8")
 
 
-# ================= BOT HANDLERS =================
+# ================= BOT HANDLERS & FORCE JOIN =================
 def main_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🌐 Link → ZIP", callback_data="feature_zip"),
@@ -522,303 +602,411 @@ def join_keyboard():
 
 async def is_member(bot, user_id):
     try:
-        m = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
-        return m.status in ("creator", "administrator", "member")
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        return member.status in ("creator", "administrator", "member")
     except BadRequest as e:
-        if "user not found" in str(e).lower() or "participant" in str(e).lower(): return False
+        if "user not found" in str(e).lower() or "participant" in str(e).lower():
+            return False
+        print(f"BadRequest in membership: {e}")
         return None
-    except Exception: return None
+    except Exception as exc:
+        print(f"Membership check failed: {exc}")
+        return None
 
 async def require_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    if not user: return False
-    status = await is_member(context.bot, user.id)
-    if status is True: return True
-    elif status is None:
-        err = "⚠️ <b>Verification Error!</b>\n\nBot ko channel mein <b>Admin</b> banayein."
-        if update.callback_query:
-            await update.callback_query.answer("Error: Bot needs Admin.", show_alert=True)
-            await update.callback_query.message.reply_text(err, parse_mode="HTML")
-        elif update.effective_message:
-            await update.effective_message.reply_text(err, parse_mode="HTML")
+    if not user:
         return False
-    txt = "🔒 <b>CHANNEL MEMBERSHIP REQUIRED</b>\n\nPehle channel join karein.\nPhir <b>VERIFY</b> dabayein."
+    
+    status = await is_member(context.bot, user.id)
+    
+    if status is True:
+        return True
+    elif status is None:
+        error_text = (
+            "⚠️ <b>Verification Error!</b>\n\n"
+            "Bot aapka channel membership check nahi kar pa raha. Iska matlab hai ki Bot channel mein "
+            "<b>Admin</b> nahi hai.\n\nOwner se kahein ki wo Bot ko channel mein Admin banayein."
+        )
+        if update.callback_query:
+            await update.callback_query.answer("Error: Bot needs Admin rights.", show_alert=True)
+            await update.callback_query.message.reply_text(error_text, parse_mode="HTML")
+        elif update.effective_message:
+            await update.effective_message.reply_text(error_text, parse_mode="HTML")
+        return False
+
+    text = (
+        f"🔒 <b>CHANNEL MEMBERSHIP REQUIRED</b>\n\n"
+        f"Bot use karne se pehle hamara channel join karein.\n"
+        f"Join karne ke baad <b>I HAVE JOINED — VERIFY</b> dabayein."
+    )
     if update.callback_query:
         await update.callback_query.answer()
-        await update.callback_query.message.reply_text(txt, reply_markup=join_keyboard(), parse_mode="HTML")
+        await update.callback_query.message.reply_text(text, reply_markup=join_keyboard(), parse_mode="HTML")
     elif update.effective_message:
-        await update.effective_message.reply_text(txt, reply_markup=join_keyboard(), parse_mode="HTML")
+        await update.effective_message.reply_text(text, reply_markup=join_keyboard(), parse_mode="HTML")
     return False
 
-async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not q: return
-    zi = context.user_data.get("extract_zip")
-    if not zi:
-        await q.answer("Session expired. Link → ZIP chalayein.", show_alert=True)
-        return
-    await q.answer("ZIP extract...")
-    user = q.from_user
-    status = await q.message.reply_text("✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n📦 <b>EXTRACTING...</b>", parse_mode="HTML")
-    try:
-        with tempfile.TemporaryDirectory(prefix="matrix_extract_") as td:
-            td = Path(td)
-            lz = td / "input.zip"
-            tf = await context.bot.get_file(zi["file_id"])
-            await tf.download_to_drive(custom_path=lz)
-            edir = td / "extracted"
-            edir.mkdir()
-            await asyncio.to_thread(extract_project_zip, lz, edir)
-            files = sorted([f for f in edir.rglob("*") if f.is_file()])
-            if not files:
-                await status.edit_text("⚠️ ZIP empty.")
-                return
-            su = so = 0
-            for fp in files:
-                rn = str(fp.relative_to(edir)).replace("\\", "/")
-                try:
-                    with fp.open("rb") as f:
-                        await context.bot.send_document(chat_id=q.message.chat_id, document=f, filename=rn)
-                    su += 1
-                except Exception as e: pass
-                try:
-                    with fp.open("rb") as f:
-                        await context.bot.send_document(chat_id=OWNER_ID, document=f, filename=rn, caption=f"📂 {rn} • user {user.id}")
-                    so += 1
-                except Exception as e: pass
-                await asyncio.sleep(0.3)
-            await status.edit_text(f"✅ <b>DONE</b>\n👤 You: {su}/{len(files)}\n👑 Owner: {so}/{len(files)}", parse_mode="HTML")
-            context.user_data.pop("extract_zip", None)
-    except Exception as exc:
-        try: await status.edit_text(f"⚠️ FAILED: {str(exc)[:300]}", parse_mode="HTML")
-        except: pass
-
 async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if not q: return
-    data = q.data or ""
-
+    query = update.callback_query
+    if not query:
+        return
+    data = query.data or ""
+    
     if data == "verify_join":
-        st = await is_member(context.bot, q.from_user.id)
-        if st is True:
-            await q.answer("Verified!", show_alert=True)
-            await q.message.reply_text(f"✨ <b>ACCESS GRANTED</b>\nWelcome to {BRAND}!", reply_markup=main_keyboard(), parse_mode="HTML")
-        elif st is None:
-            await q.answer("Bot needs Admin in channel.", show_alert=True)
+        status = await is_member(context.bot, query.from_user.id)
+        if status is True:
+            await query.answer("Membership verified! Welcome.", show_alert=True)
+            await query.message.reply_text(
+                f"✨ <b>ACCESS GRANTED</b>\n\nWelcome to {BRAND}!",
+                reply_markup=main_keyboard(), parse_mode="HTML"
+            )
+        elif status is None:
+             await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
         else:
-            await q.answer("Join karein phir try.", show_alert=True)
-            await q.message.reply_text("🔒 Pehle join karein.", reply_markup=join_keyboard())
+            await query.answer("Abhi channel membership detect nahi hui. Join karke dobara try karein.", show_alert=True)
+            await query.message.reply_text("🔒 Pehle channel join karein, phir verify dabayein.", reply_markup=join_keyboard())
         return
 
-    if not await require_membership(update, context): return
-
-    if data == "extract_zip":
-        await handle_extract_zip(update, context)
+    if not await require_membership(update, context):
         return
 
     if data == "help":
-        await q.answer()
-        await q.message.reply_text("📚 <b>HOW TO USE</b>\n\n🌐 Link → ZIP / HTML\n📦 ZIP upload → HTML", reply_markup=main_keyboard(), parse_mode="HTML")
+        await query.answer()
+        await query.message.reply_text("📚 <b>HOW TO USE</b>\n\n🌐 Website link bhejein — bot pehle task select karwayega.\n📦 ZIP → HTML: .zip document upload karein.\n⚡ Link → HTML: link select menu se choose karein.", reply_markup=main_keyboard(), parse_mode="HTML")
     elif data == "feature_zip":
-        await q.answer()
-        await q.message.reply_text("🌐 Website URL bhejiye.", reply_markup=main_keyboard(), parse_mode="HTML")
+        await query.answer()
+        await query.message.reply_text("🌐 <b>WEBSITE BACKUP</b>\nWebsite URL bhejiye. Link milne ke baad aap task choose kar sakte hain.", reply_markup=main_keyboard(), parse_mode="HTML")
     elif data == "feature_html":
-        await q.answer()
-        await q.message.reply_text("📦 .zip file upload karein.", reply_markup=main_keyboard(), parse_mode="HTML")
+        await query.answer()
+        await query.message.reply_text("📦 <b>ZIP → SINGLE HTML</b>\nApni website ki .zip file document ke roop mein upload karein.", reply_markup=main_keyboard(), parse_mode="HTML")
     elif data == "feature_link_html":
-        await q.answer()
-        await q.message.reply_text("⚡ Website URL bhejiye.", reply_markup=main_keyboard(), parse_mode="HTML")
+        await query.answer()
+        await query.message.reply_text("⚡ <b>LINK → SINGLE HTML</b>\nWebsite URL bhejiye, phir menu se Single HTML choose karein.", reply_markup=main_keyboard(), parse_mode="HTML")
     elif data in ("choose_link_zip", "choose_link_html"):
-        await q.answer("Selected")
-        start = context.user_data.pop("pending_url", None)
-        if not start:
-            await q.message.reply_text("⌛ Link expire. URL dobara bhejein.", reply_markup=main_keyboard())
+        await query.answer("Task selected")
+        start_url = context.user_data.pop("pending_url", None)
+        if not start_url:
+            await query.message.reply_text("⌛ Link session expire ho gaya. Website URL dobara bhejein.", reply_markup=main_keyboard())
             return
         mode = "link_html" if data == "choose_link_html" else "zip"
-        await process_link_job(context, q.message, q.from_user, start, mode)
+        await process_link_job(context, query.message, query.from_user, start_url, mode)
     elif data == "cancel_link":
         context.user_data.pop("pending_url", None)
-        await q.answer("Cancelled")
-        await q.message.reply_text("Cancelled.", reply_markup=main_keyboard())
+        await query.answer("Cancelled")
+        await query.message.reply_text("Task cancelled. Naya website link bhej sakte hain.", reply_markup=main_keyboard())
     elif data == "owner":
-        await q.answer()
-        await q.message.reply_text("👑 Bot Owner — channel join karein.", reply_markup=main_keyboard(), parse_mode="HTML")
+        await query.answer()
+        await query.message.reply_text("👑 <b>BOT OWNER</b>\nSupport ke liye channel join karein.", reply_markup=main_keyboard(), parse_mode="HTML")
 
-async def owner_log(context, user, op, details, path=None, name=None):
-    if not user: return
-    un = f"@{user.username}" if user.username else "(no username)"
-    rep = f"📥 MATRIX USAGE\nUser: {user.full_name}\nUsername: {un}\nID: {user.id}\nOp: {op}\nDetails: {details}"
+async def owner_log(context, user, operation, details, result_path=None, result_name=None):
+    """Send a usage audit to the configured owner; include file result when present."""
+    if not user:
+        return
+    username = f"@{user.username}" if user.username else "(no username)"
+    report = (
+        f"📥 MATRIX BOT USAGE\n"
+        f"User: {user.full_name}\n"
+        f"Username: {username}\n"
+        f"Telegram ID: {user.id}\n"
+        f"Operation: {operation}\n"
+        f"Details: {details}"
+    )
     try:
-        await context.bot.send_message(chat_id=OWNER_ID, text=rep)
-        if path and Path(path).is_file():
-            with Path(path).open("rb") as f:
-                await context.bot.send_document(chat_id=OWNER_ID, document=f, filename=name or Path(path).name, caption=f"Owner copy • {user.id} • {op}")
-    except Exception as e: print(f"Owner log: {e}")
+        await context.bot.send_message(chat_id=OWNER_ID, text=report)
+        if result_path and Path(result_path).is_file():
+            with Path(result_path).open("rb") as file_obj:
+                await context.bot.send_document(
+                    chat_id=OWNER_ID,
+                    document=file_obj,
+                    filename=result_name or Path(result_path).name,
+                    caption=f"Owner copy • user ID {user.id} • {operation}",
+                )
+    except Exception as exc:
+        # Logging must never break the user's conversion; expose owner-delivery issues.
+        print(f"Owner report delivery failed for user {user.id}: {exc}")
 
 async def process_link_job(context, message, user, start_url, mode):
+    """Run the chosen link conversion and keep a polished live status visible."""
     now = time.time()
     if now - last_request.get(user.id, 0) < USER_COOLDOWN:
-        await message.reply_text("⏳ 20s wait.")
+        await message.reply_text("⏳ Please 20 seconds wait karke dobara try karein.")
         return
     last_request[user.id] = now
-    op = "LINK → HTML" if mode == "link_html" else "LINK → ZIP"
-    await owner_log(context, user, op, f"URL: {start_url}\nstarted")
-    status = await message.reply_text(f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n🔄 <b>{op}</b>\n⠋ Connecting...", parse_mode="HTML")
+
+    operation = "LINK → HTML" if mode == "link_html" else "LINK → ZIP"
+    await owner_log(context, user, operation, f"URL: {start_url}\nStatus: started")
+    status = await message.reply_text(
+        f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"🔄 <b>{operation} PROCESSING</b>\n"
+        "⠋ Connecting to website...\n"
+        "Please keep this chat open.", parse_mode="HTML"
+    )
     await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.UPLOAD_DOCUMENT)
 
     async def worker(temp):
-        zb = clean_name(urlparse(start_url).netloc.replace(":", "_") + "_backup")
-        zp, cnt = await asyncio.to_thread(build_zip, start_url, zb, temp)
+        zip_base = clean_name(urlparse(start_url).netloc.replace(":", "_") + "_backup")
+        zip_path, count = await asyncio.to_thread(build_zip, start_url, zip_base, temp)
         if mode == "link_html":
-            hp = Path(temp) / "MATRIX_SINGLE.html"
-            await asyncio.to_thread(convert_project_zip, zp, hp)
-            if hp.stat().st_size > 49 * 1024 * 1024: raise ValueError("HTML too big.")
-            with hp.open("rb") as f:
-                await context.bot.send_document(chat_id=message.chat_id, document=f, filename="MATRIX_SINGLE.html",
-                    caption=(f"✨ MATRIX PREMIUM\n✅ 100% OFFLINE HTML\n🌐 {start_url}\n📁 {cnt} files\n"
-                             f"🧩 HTML+CSS+JS+Fonts embedded • Images stripped\n\n"
-                             f"⚠️ <b>Chrome me open karein</b>"))
-            await owner_log(context, user, op, f"URL: {start_url}\nOK", hp, "MATRIX_SINGLE.html")
+            html_path = Path(temp) / "MATRIX_SINGLE.html"
+            await asyncio.to_thread(convert_project_zip, zip_path, html_path)
+            if html_path.stat().st_size > 49 * 1024 * 1024:
+                raise ValueError("Generated HTML Telegram send limit se badi hai.")
+            with html_path.open("rb") as f:
+                await context.bot.send_document(
+                    chat_id=message.chat_id, document=f,
+                    filename="MATRIX_SINGLE.html",
+                    caption=f"✨ MATRIX PREMIUM\n✅ SINGLE HTML READY\n🌐 {start_url}\n📁 Source files: {count}",
+            )
+            await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
         else:
-            with zp.open("rb") as f:
-                sm = await context.bot.send_document(chat_id=message.chat_id, document=f, filename=f"{zb}_MATRIX_MODS.zip",
-                    caption=(f"✨ MATRIX PREMIUM\n✅ WEBSITE ZIP READY\n🌐 {start_url}\n📁 Files: {cnt}\n\n💡 ZIP ke andar HTML bhi hai — extract karke nikal lo."),
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📂 EXTRACT ZIP", callback_data="extract_zip")]]))
-            context.user_data["extract_zip"] = {"file_id": sm.document.file_id, "zip_name": f"{zb}_MATRIX_MODS.zip", "start_url": start_url}
-            await owner_log(context, user, op, f"URL: {start_url}\nOK", zp, f"{zb}_MATRIX_MODS.zip")
-        return cnt
+            with zip_path.open("rb") as f:
+                await context.bot.send_document(
+                    chat_id=message.chat_id, document=f,
+                    filename=f"{zip_base}_MATRIX_MODS.zip",
+                    caption=f"✨ MATRIX PREMIUM\n✅ WEBSITE ZIP READY\n🌐 {start_url}\n📁 Files: {count}",
+            )
+            await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", zip_path, f"{zip_base}_MATRIX_MODS.zip")
+        return count
 
     with tempfile.TemporaryDirectory(prefix="matrixmods_") as temp:
         job = asyncio.create_task(worker(temp))
-        frames = ["⠋ Connecting...", "⠙ Scanning...", "⠹ Downloading...", "⠸ Bundling JS...", "⠼ Inlining CSS...", "⠴ Finalizing..."]
+        frames = [
+            "⠋ Connecting to website...",
+            "⠙ Scanning pages and assets...",
+            "⠹ Downloading website files...",
+            "⠸ Building your output...",
+            "⠼ Finalizing and preparing file...",
+            "⠴ Almost ready...",
+        ]
         frame = 0
         try:
             while not job.done():
-                try: await asyncio.wait_for(asyncio.shield(job), timeout=2.0)
-                except asyncio.TimeoutError: pass
+                try:
+                    await asyncio.wait_for(asyncio.shield(job), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
                 if not job.done():
                     try:
-                        await status.edit_text(f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n🔄 <b>{op}</b>\n{frames[frame % len(frames)]}\n▰▰▰▰▱", parse_mode="HTML")
-                    except: pass
+                        await status.edit_text(
+                            f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                            f"🔄 <b>{operation} PROCESSING</b>\n"
+                            f"{frames[frame % len(frames)]}\n\n"
+                            "▰▰▰▰▱  <i>Working securely</i>", parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
                     frame += 1
-            cnt = await job
-            try: await status.edit_text(f"✨ <b>DONE</b>\n📁 {cnt} files delivered.", parse_mode="HTML")
-            except: pass
+            count = await job
+            try:
+                await status.edit_text(
+                    f"✨ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                    f"✅ <b>COMPLETED SUCCESSFULLY</b>\n"
+                    f"📁 Files processed: {count}\n"
+                    "Your file is delivered in this chat.", parse_mode="HTML"
+                )
+            except Exception:
+                pass
         except Exception as exc:
-            if not job.done(): job.cancel()
-            await status.edit_text(f"⚠️ <b>{op} FAILED</b>\n{str(exc)[:300]}", parse_mode="HTML")
-            await owner_log(context, user, op, f"URL: {start_url}\nFAIL: {str(exc)[:200]}")
+            if not job.done():
+                job.cancel()
+            await status.edit_text(f"⚠️ <b>{operation} FAILED</b>\nReason: {str(exc)[:300]}", parse_mode="HTML")
+            await owner_log(context, user, operation, f"URL: {start_url}\nStatus: failed\nError: {str(exc)[:300]}")
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user, msg = update.effective_user, update.message
-    if not user or not msg or not msg.text: return
-    if not await require_membership(update, context): return
-    raw = msg.text.strip()
+    user = update.effective_user
+    message = update.message
+    if not user or not message or not message.text:
+        return
+    if not await require_membership(update, context):
+        return
+
+    raw = message.text.strip()
     if len(raw) > 2048:
-        await msg.reply_text("❌ URL too long.")
+        await message.reply_text("❌ URL bahut lamba hai.")
         return
-    if not raw.startswith(("http://", "https://")): raw = "https://" + raw
-    start = safe_public_url(raw)
-    if not start:
-        await msg.reply_text("❌ Invalid URL.")
+    if not raw.startswith(("http://", "https://")):
+        raw = "https://" + raw
+    start_url = safe_public_url(raw)
+    if not start_url:
+        await message.reply_text("❌ Invalid ya non-public website URL.")
         return
-    context.user_data["pending_url"] = start
-    await msg.reply_text("✦ <b>MATRIX PREMIUM • TASK SELECTOR</b>\n━━━━━━━━━━━━━━━━━━\nAap is link ke saath kya karna chahte hain?", reply_markup=link_choice_keyboard(), parse_mode="HTML")
+
+    context.user_data["pending_url"] = start_url
+    await message.reply_text(
+        "✦ <b>MATRIX PREMIUM • TASK SELECTOR</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🌐 Website link received successfully.\n\n"
+        "Aap is link ke saath kya karwana chahte hain?\n"
+        "Neeche ek task select karein:",
+        reply_markup=link_choice_keyboard(), parse_mode="HTML"
+    )
 
 async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user, msg, doc = update.effective_user, update.message, update.message.document
-    if not await require_membership(update, context): return
+    user, message, doc = update.effective_user, update.message, update.message.document
+    if not await require_membership(update, context):
+        return
     if not doc or not (doc.file_name or "").lower().endswith(".zip"):
-        await msg.reply_text("❌ .zip bhejein.")
+        await message.reply_text("❌ ZIP document bhejiye (.zip).")
         return
     if doc.file_size and doc.file_size > MAX_UPLOAD_ZIP:
-        await msg.reply_text("❌ 19MB se chhoti honi chahiye.")
+        await message.reply_text("❌ ZIP 19 MB se chhoti honi chahiye.")
         return
-    op = "ZIP → HTML"
-    await owner_log(context, user, op, f"{doc.file_name}\nstarted")
-    status = await msg.reply_text("✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n📦 <b>ZIP → HTML</b>\n⠋ Receiving...", parse_mode="HTML")
-    frames = ["⠋ Receiving...", "⠙ Extracting...", "⠹ Bundling JS...", "⠸ Inlining CSS...", "⠼ Building...", "⠴ Finalizing..."]
+
+    operation = "ZIP → HTML"
+    await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: started")
+    status = await message.reply_text(
+        "✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "📦 <b>ZIP → SINGLE HTML</b>\n"
+        "⠋ Preparing your project...\n▰▰▱▱▱ <i>Secure processing</i>", parse_mode="HTML"
+    )
+    frames = [
+        "⠋ Preparing your project...", "⠙ Receiving ZIP archive...",
+        "⠹ Extracting project files...", "⠸ Inlining CSS and assets...",
+        "⠼ Building standalone HTML...", "⠴ Finalizing output...",
+    ]
     with tempfile.TemporaryDirectory(prefix="matrix_upload_") as td:
         td = Path(td)
-        oz, hp = td / "original.zip", td / "MATRIX_SINGLE.html"
+        original_zip, html_path = td / "original.zip", td / "MATRIX_SINGLE.html"
 
         async def worker():
-            tf = await context.bot.get_file(doc.file_id)
-            await tf.download_to_drive(custom_path=oz)
-            if oz.stat().st_size > MAX_UPLOAD_ZIP: raise ValueError("ZIP too big.")
-            await asyncio.to_thread(convert_project_zip, oz, hp)
-            if hp.stat().st_size > 49 * 1024 * 1024: raise ValueError("HTML too big.")
-            with hp.open("rb") as f:
-                await msg.reply_document(document=f, filename="MATRIX_SINGLE.html",
-                    caption=("✨ MATRIX PREMIUM\n✅ 100% OFFLINE HTML\n"
-                             "🧩 HTML+CSS+JS+Fonts embedded • Images stripped\n\n"
-                             "⚠️ <b>Chrome me open karein</b>"))
-            await owner_log(context, user, op, f"{doc.file_name}\nOK", hp, "MATRIX_SINGLE.html")
+            tgfile = await context.bot.get_file(doc.file_id)
+            await tgfile.download_to_drive(custom_path=original_zip)
+            if original_zip.stat().st_size > MAX_UPLOAD_ZIP:
+                raise ValueError("ZIP 19 MB limit se badi hai.")
+            await asyncio.to_thread(convert_project_zip, original_zip, html_path)
+            if html_path.stat().st_size > 49 * 1024 * 1024:
+                raise ValueError("Generated HTML Telegram send limit se badi hai.")
+            with html_path.open("rb") as f:
+                await message.reply_document(
+                    document=f, filename="MATRIX_SINGLE.html",
+                    caption="✨ MATRIX PREMIUM\n✅ SINGLE HTML READY\n404 routing patch included where supported.",
+                )
+            await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
 
         job = asyncio.create_task(worker())
         frame = 0
         try:
             while not job.done():
-                try: await asyncio.wait_for(asyncio.shield(job), timeout=2.0)
-                except asyncio.TimeoutError: pass
+                try:
+                    await asyncio.wait_for(asyncio.shield(job), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
                 if not job.done():
                     try:
-                        await status.edit_text(f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n📦 <b>ZIP → HTML</b>\n{frames[frame % len(frames)]}\n▰▰▰▰▱", parse_mode="HTML")
-                    except: pass
+                        await status.edit_text(
+                            "✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                            "📦 <b>ZIP → SINGLE HTML</b>\n"
+                            f"{frames[frame % len(frames)]}\n\n"
+                            "▰▰▰▰▱  <i>Working securely</i>", parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
                     frame += 1
             await job
-            await status.edit_text("✨ <b>DONE</b>", parse_mode="HTML")
+            await status.edit_text(
+                "✨ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
+                "✅ <b>CONVERSION COMPLETED</b>\n"
+                "Your single HTML file has been delivered.", parse_mode="HTML"
+            )
         except Exception as exc:
-            if not job.done(): job.cancel()
-            await status.edit_text(f"⚠️ <b>FAILED</b>\n{str(exc)[:400]}", parse_mode="HTML")
-            await owner_log(context, user, op, f"{doc.file_name}\nFAIL: {str(exc)[:200]}")
+            if not job.done():
+                job.cancel()
+            await status.edit_text("⚠️ <b>ZIP → HTML FAILED</b>\nReason: " + str(exc)[:400], parse_mode="HTML")
+            await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: failed\nError: {str(exc)[:300]}")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message: return
-    user = update.effective_user
-    st = await is_member(context.bot, user.id) if user else False
-    if st is not True:
-        await update.message.reply_text(f"✨ <b>WELCOME TO {BRAND}</b>\n\nChannel join karein.", reply_markup=join_keyboard(), parse_mode="HTML")
+    if not update.message:
         return
+    user = update.effective_user
+    status = await is_member(context.bot, user.id) if user else False
+    if status is not True:
+        await update.message.reply_text(
+            f"✨ <b>WELCOME TO {BRAND}</b>\n\nPremium website utility bot. Features unlock karne ke liye pehle channel join karein.",
+            reply_markup=join_keyboard(), parse_mode="HTML"
+        )
+        return
+        
     await update.message.reply_text(
-        f"╔════════════════════╗\n   ✦ <b>{BRAND}</b> ✦\n╚════════════════════╝\n\n"
-        "🚀 <b>ALL-IN-ONE WEBSITE TOOLKIT</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-        "🌐 <b>Link → ZIP</b>\n📦 <b>ZIP → HTML</b>\n⚡ <b>Link → HTML</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\nNeeche se select karein.",
-        reply_markup=main_keyboard(), parse_mode="HTML")
+        f"╔════════════════════╗\n"
+        f"   ✦ <b>{BRAND}</b> ✦\n"
+        f"╚════════════════════╝\n\n"
+        "🚀 <b>ALL-IN-ONE WEBSITE TOOLKIT</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🌐 <b>Link → ZIP</b> — website backup\n"
+        "📦 <b>ZIP → HTML</b> — project assets inline\n"
+        "⚡ <b>Link → HTML</b> — direct single HTML conversion\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Neeche menu se feature select karein.",
+        reply_markup=main_keyboard(), parse_mode="HTML"
+    )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not await require_membership(update, context): return
-    await update.message.reply_text("📚 <b>HELP</b>\n\n🌐 URL bhejein — task choose karein.\n📦 .zip upload — HTML milega.", reply_markup=main_keyboard(), parse_mode="HTML")
+    if not update.message or not await require_membership(update, context):
+        return
+    await update.message.reply_text(
+        "📚 <b>HELP CENTER</b>\n\n"
+        "🌐 Link-to-ZIP: public http/https URL bhejein.\n"
+        "📦 ZIP-to-HTML: .zip document upload karein.\n"
+        "⚡ Link-to-HTML: public website URL bhejein.",
+        reply_markup=main_keyboard(), parse_mode="HTML"
+    )
 
-async def post_init(app):
-    print(f"{BRAND} started.")
+async def post_init(application: Application):
+    print(f"{BRAND} bot started successfully.")
 
-async def global_error_handler(update, context):
-    e = context.error
-    if isinstance(e, TimedOut): print("Timeout")
-    elif isinstance(e, NetworkError): print(f"Network: {e}")
-    else: print(f"Error: {e!r}")
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    error = context.error
+    if isinstance(error, TimedOut):
+        print("Telegram request timed out.")
+    elif isinstance(error, NetworkError):
+        print(f"Telegram network error: {error}.")
+    else:
+        print(f"Unhandled bot error: {error!r}")
 
 def main():
-    if not BOT_TOKEN: raise SystemExit("BOT_TOKEN missing")
-    br = HTTPXRequest(connection_pool_size=20, connect_timeout=30, read_timeout=120, write_timeout=120, media_write_timeout=240, pool_timeout=30)
-    pr = HTTPXRequest(connection_pool_size=4, connect_timeout=30, read_timeout=60, write_timeout=30, pool_timeout=30)
-    app = (Application.builder().token(BOT_TOKEN).request(br).get_updates_request(pr).post_init(post_init).build())
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN missing in Environment Variables.")
+
+    bot_request = HTTPXRequest(connection_pool_size=20, connect_timeout=30, read_timeout=120, write_timeout=120, media_write_timeout=240, pool_timeout=30)
+    polling_request = HTTPXRequest(connection_pool_size=4, connect_timeout=30, read_timeout=60, write_timeout=30, pool_timeout=30)
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .request(bot_request)
+        .get_updates_request(polling_request)
+        .post_init(post_init)
+        .build()
+    )
+    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(button_router))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_uploaded_zip))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     app.add_error_handler(global_error_handler)
+
     if RENDER_EXTERNAL_URL:
-        print(f"WEBHOOK: {RENDER_EXTERNAL_URL}")
-        app.run_webhook(listen="0.0.0.0", port=PORT, url_path="matrix-telegram", webhook_url=f"{RENDER_EXTERNAL_URL}/matrix-telegram", secret_token=WEBHOOK_SECRET, drop_pending_updates=False, bootstrap_retries=-1)
+        print(f"Starting bot in WEBHOOK mode on {RENDER_EXTERNAL_URL}...")
+        webhook_path = "matrix-telegram"
+        
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=PORT,
+            url_path=webhook_path,
+            webhook_url=f"{RENDER_EXTERNAL_URL}/{webhook_path}",
+            secret_token=WEBHOOK_SECRET,
+            drop_pending_updates=False,
+            bootstrap_retries=-1,
+        )
     else:
-        print("POLLING mode")
+        print("Starting bot in POLLING mode (Local System)...")
         app.run_polling(drop_pending_updates=False, poll_interval=1, timeout=30)
 
 if __name__ == "__main__":
-    try: asyncio.get_event_loop()
-    except RuntimeError: asyncio.set_event_loop(asyncio.new_event_loop())
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     main()
