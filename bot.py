@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈 — Ultimate Website-to-ZIP & ZIP-to-HTML Bot
-# Features: Vite Chunks Support, React Router Fix, Full Asset Inlining.
+# Features: Vite Chunks Support, React Router Fix, Code-Only Asset Inlining.
 
 import asyncio
 import ipaddress
@@ -51,7 +51,7 @@ last_request = {}
 MAX_UPLOAD_ZIP = 19 * 1024 * 1024
 MAX_UNPACKED_BYTES = 150 * 1024 * 1024
 
-# ================= WEBSITE TO ZIP LOGIC (Unchanged) =================
+# ================= WEBSITE TO ZIP LOGIC =================
 class LinkParser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -138,7 +138,6 @@ def local_path(url, host, content_type=""):
     if not suffix:
         mime = (content_type or "").split(";", 1)[0].strip().lower()
         guessed = mimetypes.guess_extension(mime) if mime else None
-        # Normalize common MIME aliases to browser-friendly extensions.
         ext_map = {
             "text/html": ".html", "application/javascript": ".js",
             "text/javascript": ".js", "application/x-javascript": ".js",
@@ -222,7 +221,7 @@ def build_zip(start_url, zip_base, work_dir):
     return zip_path, len(saved)
 
 
-# ================= ULTIMATE ZIP TO HTML LOGIC =================
+# ================= ZIP TO SINGLE HTML (CODE-ONLY INLINING) =================
 def extract_project_zip(zip_path, root):
     total = 0
     with zipfile.ZipFile(zip_path) as zf:
@@ -242,10 +241,6 @@ def extract_project_zip(zip_path, root):
                 with zf.open(item) as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
 
-def asset_data_uri(path):
-    mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    return "data:%s;base64,%s" % (mime, base64.b64encode(path.read_bytes()).decode("ascii"))
-
 def local_asset(base_dir, value, root):
     value = (value or "").strip()
     if not value or value.startswith(("#", "data:", "blob:", "http:", "https:", "//", "javascript:", "mailto:")):
@@ -260,6 +255,12 @@ def local_asset(base_dir, value, root):
     return path if path.is_file() and (path == root or root in path.parents) else None
 
 def inline_css_assets(css, css_path, root, seen=None):
+    """Recursively inline @import'd CSS.
+
+    Only .css / .js / .html are ever embedded in the single HTML output — image
+    and font url() references are intentionally left untouched so no pictures
+    or other binaries get base64-bloated into the file.
+    """
     seen = seen or set()
     import_re = re.compile(r"""@import\s+(?:url\()?["']?([^"')\s;]+)["']?\)?\s*;""", re.I)
     def replace_import(match):
@@ -268,12 +269,7 @@ def inline_css_assets(css, css_path, root, seen=None):
             return match.group(0)
         seen.add(asset)
         return inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, root, seen)
-    css = import_re.sub(replace_import, css)
-    url_re = re.compile(r"""url\(\s*(["']?)(.*?)\1\s*\)""", re.I)
-    def replace_url(match):
-        asset = local_asset(css_path.parent, match.group(2), root)
-        return "url('%s')" % asset_data_uri(asset) if asset else match.group(0)
-    return url_re.sub(replace_url, css)
+    return import_re.sub(replace_import, css)
 
 class SingleHTMLInliner(HTMLParser):
     def __init__(self, source, entry, root, depth=0, asset_map=None, import_map=None):
@@ -288,7 +284,7 @@ class SingleHTMLInliner(HTMLParser):
         values = dict(attrs)
         tag_lower = tag.lower()
 
-        # Recursively inline local iframe HTML (for example /panel.html).
+        # Recursively inline local iframe HTML (only .html / .htm pages).
         # A depth limit prevents circular iframe references.
         if tag_lower == "iframe" and values.get("src") and self.depth < 8:
             iframe_page = local_asset(self.entry.parent, values["src"], self.root)
@@ -314,23 +310,33 @@ var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){
                 except Exception:
                     pass
 
-        # Ignore Vite modulepreload to stop missing asset errors
+        # Ignore Vite modulepreload — nothing to preload in single HTML
         if tag_lower == "link" and values.get("rel") == "modulepreload":
             return
 
         if tag_lower == "link" and values.get("href"):
-            asset = local_asset(self.entry.parent, values["href"], self.root)
-            if asset and "stylesheet" in values.get("rel", "").lower() and asset.suffix.lower() == ".css":
-                css = inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, self.root)
-                self.output.append("<style>\n" + css + "\n</style>")
+            rel = values.get("rel", "").lower()
+            href_val = values.get("href", "")
+            if "stylesheet" in rel:
+                asset = local_asset(self.entry.parent, href_val, self.root)
+                if asset and asset.suffix.lower() == ".css":
+                    css = inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, self.root)
+                    self.output.append("<style>\n" + css + "\n</style>")
+                    return
+                if href_val.startswith("data:"):
+                    pass  # already inline — let it through unchanged
+                else:
+                    return  # drop external / non-CSS stylesheet
+            # Drop remaining resource-loading link tags (icons, fonts, manifests, preloads).
+            if any(tok in rel for tok in (
+                "icon", "preload", "prefetch", "preconnect", "dns-prefetch",
+                "manifest", "apple-touch", "mask-icon", "font", "alternate",
+            )):
                 return
-            if asset and "icon" in values.get("rel", "").lower():
-                values["href"] = asset_data_uri(asset)
 
         if tag_lower == "script" and values.get("src"):
             asset = local_asset(self.entry.parent, values["src"], self.root)
             if asset and asset.suffix.lower() in (".js", ".mjs"):
-                # Preserve attributes like type="module"
                 attrs_text = "".join(
                     ' %s="%s"' % (k, v)
                     for k, v in attrs
@@ -342,22 +348,21 @@ var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){
                 self.output.append("<script%s>\n%s\n</script>" % (attrs_text, js_text))
                 return
 
-        for attr in ("src", "poster"):
-            if values.get(attr):
-                asset = local_asset(self.entry.parent, values[attr], self.root)
-                if asset:
-                    values[attr] = asset_data_uri(asset)
-
-        if values.get("srcset"):
-            candidates = []
-            for part in values["srcset"].split(","):
-                bits = part.strip().split()
-                if bits:
-                    asset = local_asset(self.entry.parent, bits[0], self.root)
-                    if asset:
-                        bits[0] = asset_data_uri(asset)
-                    candidates.append(" ".join(bits))
-            values["srcset"] = ", ".join(candidates)
+        # ONLY .js / .css / .html are embedded. Strip image & media source refs so
+        # the browser never tries to load or fetch pictures, fonts, or other binaries.
+        MEDIA_SRC_ATTRS = {
+            "img": ("src", "srcset"),
+            "video": ("src", "poster"),
+            "audio": ("src",),
+            "source": ("src", "srcset"),
+            "track": ("src",),
+            "embed": ("src",),
+            "object": ("data",),
+        }
+        for attr in MEDIA_SRC_ATTRS.get(tag_lower, ()):
+            values.pop(attr, None)
+        if tag_lower == "input" and values.get("type", "").lower() == "image":
+            values.pop("src", None)
 
         attrs_text = "".join(
             (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
@@ -380,27 +385,29 @@ def convert_project_zip(zip_path, output_path):
         root.mkdir()
         extract_project_zip(zip_path, root)
 
-        # 1. Build Asset Map for Vite chunks & dynamic assets
+        # 1. Build asset map for Vite chunks / dynamic imports.
+        #    ONLY .js, .mjs and .css are registered — images/fonts/etc are skipped
+        #    because the user wants a lightweight code-only single HTML file.
         asset_map = {}
         import_map = {}
         for file_path in root.rglob("*"):
-            if not file_path.is_file(): continue
+            if not file_path.is_file():
+                continue
             rel_path = file_path.relative_to(root).as_posix()
-            if rel_path.endswith((".html", ".htm")): continue
-
-            b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
-            mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            data_uri = f"data:{mime};base64,{b64}"
-
-            # Map all possible path variations
-            for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
-                asset_map[p] = data_uri
-
-            # Register JS in ImportMap for dynamic Vite imports
-            if rel_path.endswith((".js", ".mjs")):
+            ext = file_path.suffix.lower()
+            if ext in (".html", ".htm"):
+                continue
+            if ext in (".js", ".mjs"):
+                b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
                 js_uri = f"data:text/javascript;base64,{b64}"
                 for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
+                    asset_map[p] = js_uri
                     import_map[p] = js_uri
+            elif ext == ".css":
+                b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
+                css_uri = f"data:text/css;base64,{b64}"
+                for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
+                    asset_map[p] = css_uri
 
         import_map_tag = f'<script type="importmap">\n{json.dumps({"imports": import_map})}\n</script>\n' if import_map else ""
 
@@ -417,15 +424,17 @@ def convert_project_zip(zip_path, output_path):
         entry = all_html[0]
         site_root = root.resolve()
 
-        parser = SingleHTMLInliner(entry.read_text("utf-8", errors="replace"), entry, site_root, asset_map=asset_map, import_map=import_map)
+        parser = SingleHTMLInliner(
+            entry.read_text("utf-8", errors="replace"), entry, site_root,
+            asset_map=asset_map, import_map=import_map,
+        )
         result = "".join(parser.output)
 
-        # 2. Ultimate Router & Fetch Hijack (Works in Chrome & Telegram)
+        # 2. Router + fetch/XHR hijack (JS chunks only, no image patching).
         routing_fix = f"""
         <script>
         window.__ASSET_MAP__ = {json.dumps(asset_map)};
         (function() {{
-            // Override fetch to serve local assets
             var origFetch = window.fetch;
             window.fetch = function(input, init) {{
                 var url = typeof input === 'string' ? input : input.url;
@@ -435,7 +444,6 @@ def convert_project_zip(zip_path, output_path):
                 return origFetch.apply(this, arguments);
             }};
 
-            // Override XHR
             var origXHR = window.XMLHttpRequest.prototype.open;
             window.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {{
                 if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
@@ -444,24 +452,6 @@ def convert_project_zip(zip_path, output_path):
                 return origXHR.apply(this, arguments);
             }};
 
-            // Override Image Src
-            try {{
-                var origImgSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
-                if (origImgSrc && origImgSrc.set) {{
-                    Object.defineProperty(HTMLImageElement.prototype, "src", {{
-                        set: function(val) {{
-                            if (window.__ASSET_MAP__ && window.__ASSET_MAP__[val]) {{
-                                origImgSrc.set.call(this, window.__ASSET_MAP__[val]);
-                            }} else {{
-                                origImgSrc.set.call(this, val);
-                            }}
-                        }},
-                        get: origImgSrc.get
-                    }});
-                }}
-            }} catch(e) {{}}
-
-            // SPA Router Hijack
             var isLocal = window.location.protocol === 'file:' || window.location.protocol === 'content:';
             if (isLocal) {{
                 if (!window.location.hash) {{
@@ -661,7 +651,6 @@ async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE)
             for fp in files:
                 rel_name = str(fp.relative_to(extract_dir)).replace("\\", "/")
 
-                # Send to user
                 try:
                     with fp.open("rb") as f:
                         await context.bot.send_document(
@@ -673,7 +662,6 @@ async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 except Exception as e:
                     print(f"User send failed [{rel_name}]: {e}")
 
-                # Send to owner
                 try:
                     with fp.open("rb") as f:
                         await context.bot.send_document(
@@ -686,7 +674,7 @@ async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 except Exception as e:
                     print(f"Owner send failed [{rel_name}]: {e}")
 
-                await asyncio.sleep(0.3)  # rate-limit safety
+                await asyncio.sleep(0.3)
 
             await status.edit_text(
                 f"✦ <b>MATRIX PREMIUM</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -720,7 +708,7 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_keyboard(), parse_mode="HTML"
             )
         elif status is None:
-             await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
+            await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
         else:
             await query.answer("Abhi channel membership detect nahi hui. Join karke dobara try karein.", show_alert=True)
             await query.message.reply_text("🔒 Pehle channel join karein, phir verify dabayein.", reply_markup=join_keyboard())
@@ -785,7 +773,6 @@ async def owner_log(context, user, operation, details, result_path=None, result_
                     caption=f"Owner copy • user ID {user.id} • {operation}",
                 )
     except Exception as exc:
-        # Logging must never break the user's conversion; expose owner-delivery issues.
         print(f"Owner report delivery failed for user {user.id}: {exc}")
 
 async def process_link_job(context, message, user, start_url, mode):
@@ -818,7 +805,13 @@ async def process_link_job(context, message, user, start_url, mode):
                 await context.bot.send_document(
                     chat_id=message.chat_id, document=f,
                     filename="MATRIX_SINGLE.html",
-                    caption=f"✨ MATRIX PREMIUM\n✅ SINGLE HTML READY\n🌐 {start_url}\n📁 Source files: {count}",
+                    caption=(
+                        f"✨ MATRIX PREMIUM\n"
+                        f"✅ SINGLE HTML READY\n"
+                        f"🌐 {start_url}\n"
+                        f"📁 Source files: {count}\n"
+                        f"🧩 Only .js / .css / .html embedded"
+                    ),
                 )
             await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
         else:
@@ -838,7 +831,6 @@ async def process_link_job(context, message, user, start_url, mode):
                         InlineKeyboardButton("📂 EXTRACT ZIP", callback_data="extract_zip")
                     ]]),
                 )
-            # Remember this ZIP so the extract button works later
             context.user_data["extract_zip"] = {
                 "file_id": sent_msg.document.file_id,
                 "zip_name": f"{zip_base}_MATRIX_MODS.zip",
@@ -940,7 +932,7 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     frames = [
         "⠋ Preparing your project...", "⠙ Receiving ZIP archive...",
-        "⠹ Extracting project files...", "⠸ Inlining CSS and assets...",
+        "⠹ Extracting project files...", "⠸ Inlining CSS and JS...",
         "⠼ Building standalone HTML...", "⠴ Finalizing output...",
     ]
     with tempfile.TemporaryDirectory(prefix="matrix_upload_") as td:
@@ -958,7 +950,12 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
             with html_path.open("rb") as f:
                 await message.reply_document(
                     document=f, filename="MATRIX_SINGLE.html",
-                    caption="✨ MATRIX PREMIUM\n✅ SINGLE HTML READY\n404 routing patch included where supported.",
+                    caption=(
+                        "✨ MATRIX PREMIUM\n"
+                        "✅ SINGLE HTML READY\n"
+                        "🧩 Only .js / .css / .html embedded\n"
+                        "404 routing patch included where supported."
+                    ),
                 )
             await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
 
