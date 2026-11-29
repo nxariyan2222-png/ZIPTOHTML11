@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # 𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈 — Ultimate Website-to-ZIP & ZIP-to-HTML Bot
-# Clean + working build: HTML + CSS + JS sab inline hote hain,
-# aur Vite/React ke dynamic JS chunks + CSS bhi load hote hain.
+# Features: Vite Chunks Support, Full JS/CSS Inlining, Clean Layout (No Broken Images).
 
 import asyncio
 import ipaddress
@@ -51,6 +50,9 @@ last_request = {}
 
 MAX_UPLOAD_ZIP = 19 * 1024 * 1024
 MAX_UNPACKED_BYTES = 150 * 1024 * 1024
+
+# 1x1 Transparent Image (to prevent broken image icons without loading actual pictures)
+TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
 # ================= WEBSITE TO ZIP LOGIC =================
 class LinkParser(HTMLParser):
@@ -221,10 +223,7 @@ def build_zip(start_url, zip_base, work_dir):
     return zip_path, len(saved)
 
 
-# ================= ZIP → SINGLE HTML =================
-# Rule: HTML + CSS + JS sab inline, sab use ho. Images/fonts/chunks-only excluded.
-# Runtime bridge sirf itna: import map + fetch/XHR override (Vite ke liye zaroori).
-
+# ================= ZIP → SINGLE HTML (SMART INLINING) =================
 def extract_project_zip(zip_path, root):
     total = 0
     with zipfile.ZipFile(zip_path) as zf:
@@ -258,7 +257,6 @@ def local_asset(base_dir, value, root):
     return path if path.is_file() and (path == root or root in path.parents) else None
 
 def inline_css_imports(css, css_path, root, seen=None):
-    """@import 'x.css' ko merge karta hai. url(...) ko chhedta nahi."""
     seen = seen or set()
     import_re = re.compile(r"""@import\s+(?:url\()?["']?([^"')\s;]+)["']?\)?\s*;""", re.I)
     def replace_import(match):
@@ -269,37 +267,67 @@ def inline_css_imports(css, css_path, root, seen=None):
         return inline_css_imports(asset.read_text("utf-8", errors="replace"), asset, root, seen)
     return import_re.sub(replace_import, css)
 
-class SimpleHTMLMerger(HTMLParser):
-    def __init__(self, source, entry, root, depth=0):
+class SingleHTMLInliner(HTMLParser):
+    def __init__(self, source, entry, root, depth=0, asset_map=None, import_map=None):
         super().__init__(convert_charrefs=False)
         self.entry, self.root, self.output = entry, root, []
         self.depth = depth
+        self.asset_map = asset_map or {}
+        self.import_map = import_map or {}
         self.feed(source)
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         tag_lower = tag.lower()
 
-        # <link rel="stylesheet"> → inline <style>
-        if tag_lower == "link":
-            rel = values.get("rel", "").lower()
-            href_val = values.get("href", "")
-            if "stylesheet" in rel:
-                asset = local_asset(self.entry.parent, href_val, self.root)
-                if asset and asset.suffix.lower() == ".css":
-                    css = inline_css_imports(
-                        asset.read_text("utf-8", errors="replace"), asset, self.root
+        # 1. Inline iframe HTML
+        if tag_lower == "iframe" and values.get("src") and self.depth < 8:
+            iframe_page = local_asset(self.entry.parent, values["src"], self.root)
+            if iframe_page and iframe_page.suffix.lower() in (".html", ".htm"):
+                try:
+                    child = SingleHTMLInliner(
+                        iframe_page.read_text("utf-8", errors="replace"),
+                        iframe_page, self.root, self.depth + 1,
+                        self.asset_map, self.import_map,
                     )
-                    self.output.append("<style>\n" + css + "\n</style>")
-                return
-            # icon/preload/manifest/font — drop
+                    child_html = "".join(child.output)
+                    # Small bridge script for iframes
+                    bridge = "<script>window.__ASSET_MAP__=" + json.dumps(self.asset_map) + r""";
+(function(){var f=window.fetch;window.fetch=function(i,o){var u=typeof i==="string"?i:i.url;return f.call(this,window.__ASSET_MAP__[u]||u,o)};
+var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=window.__ASSET_MAP__[u]||u;return x.apply(this,arguments)};})();</script>"""
+                    if self.import_map:
+                        bridge = '<script type="importmap">' + json.dumps({"imports": self.import_map}) + "</script>" + bridge
+                    
+                    if re.search(r"</head\s*>", child_html, re.I):
+                        child_html = re.sub(r"</head\s*>", lambda m: bridge + m.group(0), child_html, count=1, flags=re.I)
+                    else:
+                        child_html = "<head>" + bridge + "</head>" + child_html
+                    values.pop("src", None)
+                    values["srcdoc"] = child_html
+                except Exception:
+                    pass
+
+        # 2. Ignore modulepreload (we already inline everything)
+        if tag_lower == "link" and values.get("rel") == "modulepreload":
             return
 
-        # <script src="...js"> → inline <script>
+        # 3. Inline CSS
+        if tag_lower == "link" and values.get("href"):
+            asset = local_asset(self.entry.parent, values["href"], self.root)
+            if asset and "stylesheet" in values.get("rel", "").lower() and asset.suffix.lower() == ".css":
+                css = inline_css_imports(asset.read_text("utf-8", errors="replace"), asset, self.root)
+                self.output.append("<style>\n" + css + "\n</style>")
+                return
+            
+            # Drop icons / fonts / manifest links
+            if any(tok in values.get("rel", "").lower() for tok in ("icon", "preload", "prefetch", "manifest", "font")):
+                return
+
+        # 4. Inline JS
         if tag_lower == "script" and values.get("src"):
             asset = local_asset(self.entry.parent, values["src"], self.root)
             if asset and asset.suffix.lower() in (".js", ".mjs"):
-                js_attrs = "".join(
+                attrs_text = "".join(
                     ' %s="%s"' % (k, v)
                     for k, v in attrs
                     if k.lower() not in ("src", "defer", "async", "crossorigin", "integrity")
@@ -307,37 +335,17 @@ class SimpleHTMLMerger(HTMLParser):
                 )
                 js_text = asset.read_text("utf-8", errors="replace")
                 js_text = re.sub(r"</script", r"<\\/script", js_text, flags=re.I)
-                self.output.append("<script%s>\n%s\n</script>" % (js_attrs, js_text))
-            return
+                self.output.append("<script%s>\n%s\n</script>" % (attrs_text, js_text))
+                return
 
-        # <iframe src="page.html"> → srcdoc (recursive)
-        if tag_lower == "iframe" and values.get("src") and self.depth < 8:
-            page = local_asset(self.entry.parent, values["src"], self.root)
-            if page and page.suffix.lower() in (".html", ".htm"):
-                try:
-                    child = SimpleHTMLMerger(
-                        page.read_text("utf-8", errors="replace"),
-                        page, self.root, self.depth + 1,
-                    )
-                    values.pop("src", None)
-                    values["srcdoc"] = "".join(child.output)
-                except Exception:
-                    pass
-
-        # Pictures / media ke src hata do — sirf code chahiye
-        MEDIA_SRC_ATTRS = {
-            "img": ("src", "srcset"),
-            "video": ("src", "poster"),
-            "audio": ("src",),
-            "source": ("src", "srcset"),
-            "track": ("src",),
-            "embed": ("src",),
-            "object": ("data",),
-        }
-        for attr in MEDIA_SRC_ATTRS.get(tag_lower, ()):
-            values.pop(attr, None)
+        # 5. Fix Images / Media (Replace src with transparent 1x1 GIF to prevent broken icons)
+        # User wants no pictures, but layout shouldn't break.
+        if tag_lower in ("img", "video", "audio", "source", "track", "embed"):
+            if values.get("src"): values["src"] = TRANSPARENT_GIF
+            if values.get("poster"): values["poster"] = TRANSPARENT_GIF
+            if "srcset" in values: del values["srcset"]
         if tag_lower == "input" and values.get("type", "").lower() == "image":
-            values.pop("src", None)
+            values["src"] = TRANSPARENT_GIF
 
         attrs_text = "".join(
             (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
@@ -347,7 +355,7 @@ class SimpleHTMLMerger(HTMLParser):
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
-
+        self.output.append("</%s>" % tag)
     def handle_endtag(self, tag): self.output.append("</%s>" % tag)
     def handle_data(self, data): self.output.append(data)
     def handle_entityref(self, name): self.output.append("&%s;" % name)
@@ -360,81 +368,82 @@ def convert_project_zip(zip_path, output_path):
         root.mkdir()
         extract_project_zip(zip_path, root)
 
-        # --- Asset map: sirf JS/CSS (koi image / font nahi) ---
+        # Build Asset Map & Import Map ONLY for JS/CSS (No images = smaller file)
         asset_map = {}
         import_map = {}
         for file_path in root.rglob("*"):
-            if not file_path.is_file():
-                continue
-            ext = file_path.suffix.lower()
-            if ext in (".html", ".htm"):
-                continue
+            if not file_path.is_file(): continue
             rel_path = file_path.relative_to(root).as_posix()
-            variants = [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]
-            try:
-                raw = file_path.read_bytes()
-            except Exception:
-                continue
+            ext = file_path.suffix.lower()
+            if ext in (".html", ".htm"): continue
+            
+            b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
+            
             if ext in (".js", ".mjs"):
-                uri = "data:text/javascript;base64," + base64.b64encode(raw).decode("ascii")
-                for p in variants:
-                    asset_map[p] = uri
-                    import_map[p] = uri
+                js_uri = f"data:text/javascript;base64,{b64}"
+                for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
+                    asset_map[p] = js_uri
+                    import_map[p] = js_uri
             elif ext == ".css":
-                uri = "data:text/css;base64," + base64.b64encode(raw).decode("ascii")
-                for p in variants:
-                    asset_map[p] = uri
+                css_uri = f"data:text/css;base64,{b64}"
+                for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
+                    asset_map[p] = css_uri
 
-        # --- Entry HTML ---
+        import_map_tag = f'<script type="importmap">\n{json.dumps({"imports": import_map})}\n</script>\n' if import_map else ""
+
         all_html = list(root.rglob("*.html")) + list(root.rglob("*.htm"))
         if not all_html:
             raise ValueError("ZIP mein koi HTML page nahi mila.")
-
+            
         def entry_rank(p):
             n = p.name.lower()
             priority = 0 if n == "index.html" else 1 if n == "index.htm" else 2 if n == "main.html" else 3
             return (priority, len(p.relative_to(root).parts), str(p).lower())
-
+            
         all_html.sort(key=entry_rank)
         entry = all_html[0]
         site_root = root.resolve()
-
-        merger = SimpleHTMLMerger(
-            entry.read_text("utf-8", errors="replace"), entry, site_root,
+        
+        parser = SingleHTMLInliner(
+            entry.read_text("utf-8", errors="replace"), entry, site_root, 
+            asset_map=asset_map, import_map=import_map
         )
-        result = "".join(merger.output)
-
-        # --- Minimal runtime bridge (JS/CSS chunks ke liye zaroori) ---
-        bridge_parts = []
-        if import_map:
-            bridge_parts.append(
-                '<script type="importmap">' + json.dumps({"imports": import_map}) + '</script>'
-            )
-        if asset_map:
-            bridge_parts.append(
-                '<script>window.__MM_ASSETS__=' + json.dumps(asset_map) + ';'
-                '(function(){'
-                'var f=window.fetch;'
-                'window.fetch=function(i,o){'
-                'var u=typeof i==="string"?i:i.url;'
-                'if(window.__MM_ASSETS__[u])return f.call(this,window.__MM_ASSETS__[u],o);'
-                'return f.apply(this,arguments)};'
-                'var x=XMLHttpRequest.prototype.open;'
-                'XMLHttpRequest.prototype.open=function(m,u){'
-                'if(window.__MM_ASSETS__[u])arguments[1]=window.__MM_ASSETS__[u];'
-                'return x.apply(this,arguments)};'
-                '})();</script>'
-            )
-        bridge = "".join(bridge_parts)
-
-        if bridge:
-            if re.search(r"<head\s*>", result, re.I):
-                result = re.sub(r"<head\s*>", lambda m: "<head>\n" + bridge, result, count=1, flags=re.I)
-            elif re.search(r"<html\s*>", result, re.I):
-                result = re.sub(r"<html\s*>", lambda m: "<html>\n<head>" + bridge + "</head>", result, count=1, flags=re.I)
-            else:
-                result = bridge + result
-
+        result = "".join(parser.output)
+        
+        # Final Bridge Script (Fetch & XHR override for Vite)
+        routing_fix = f"""
+        <script>
+        window.__ASSET_MAP__ = {json.dumps(asset_map)};
+        (function() {{
+            var origFetch = window.fetch;
+            window.fetch = function(input, init) {{
+                var url = typeof input === 'string' ? input : input.url;
+                if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
+                    return origFetch(window.__ASSET_MAP__[url], init);
+                }}
+                return origFetch.apply(this, arguments);
+            }};
+            
+            var origXHR = window.XMLHttpRequest.prototype.open;
+            window.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {{
+                if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
+                    arguments[1] = window.__ASSET_MAP__[url];
+                }}
+                return origXHR.apply(this, arguments);
+            }};
+        }})();
+        </script>
+        """
+        
+        head_injection = import_map_tag + routing_fix
+        
+        if re.search(r"<head\s*>", result, re.I):
+            result = re.sub(r"<head\s*>", lambda m: "<head>\n" + head_injection, result, count=1, flags=re.I)
+        elif re.search(r"<html\s*>", result, re.I):
+            result = re.sub(r"<html\s*>", lambda m: "<html>\n<head>\n" + head_injection + "</head>", result, count=1, flags=re.I)
+        else:
+            result = head_injection + result
+            
         Path(output_path).write_text(result, encoding="utf-8")
 
 
@@ -469,19 +478,17 @@ async def is_member(bot, user_id):
     except BadRequest as e:
         if "user not found" in str(e).lower() or "participant" in str(e).lower():
             return False
-        print(f"BadRequest in membership: {e}")
         return None
-    except Exception as exc:
-        print(f"Membership check failed: {exc}")
+    except Exception:
         return None
 
 async def require_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
         return False
-
+    
     status = await is_member(context.bot, user.id)
-
+    
     if status is True:
         return True
     elif status is None:
@@ -560,9 +567,7 @@ async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 try:
                     with fp.open("rb") as f:
                         await context.bot.send_document(
-                            chat_id=query.message.chat_id,
-                            document=f,
-                            filename=rel_name,
+                            chat_id=query.message.chat_id, document=f, filename=rel_name
                         )
                     sent_user += 1
                 except Exception as e:
@@ -571,9 +576,7 @@ async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 try:
                     with fp.open("rb") as f:
                         await context.bot.send_document(
-                            chat_id=OWNER_ID,
-                            document=f,
-                            filename=rel_name,
+                            chat_id=OWNER_ID, document=f, filename=rel_name,
                             caption=f"📂 Extracted • user {user.id} • {zip_name}",
                         )
                     sent_owner += 1
@@ -593,8 +596,7 @@ async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception as exc:
         try:
             await status.edit_text(
-                f"⚠️ <b>EXTRACTION FAILED</b>\nReason: {str(exc)[:300]}",
-                parse_mode="HTML"
+                f"⚠️ <b>EXTRACTION FAILED</b>\nReason: {str(exc)[:300]}", parse_mode="HTML"
             )
         except Exception:
             pass
@@ -604,7 +606,7 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not query:
         return
     data = query.data or ""
-
+    
     if data == "verify_join":
         status = await is_member(context.bot, query.from_user.id)
         if status is True:
@@ -614,7 +616,7 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_keyboard(), parse_mode="HTML"
             )
         elif status is None:
-            await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
+             await query.answer("Error: Bot needs Admin rights in channel.", show_alert=True)
         else:
             await query.answer("Abhi channel membership detect nahi hui. Join karke dobara try karein.", show_alert=True)
             await query.message.reply_text("🔒 Pehle channel join karein, phir verify dabayein.", reply_markup=join_keyboard())
@@ -714,7 +716,8 @@ async def process_link_job(context, message, user, start_url, mode):
                         f"✅ SINGLE HTML READY\n"
                         f"🌐 {start_url}\n"
                         f"📁 Source files: {count}\n"
-                        f"🧩 Full HTML + CSS + JS inline"
+                        f"🧩 Full HTML + CSS + JS inline\n\n"
+                        f"⚠️ <b>Note:</b> Telegram in-app browser me React/Vite apps kabhi kabhi blank dikh sakte hain. Isko <b>Chrome</b> me open karein."
                     ),
                 )
             await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -836,7 +839,7 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     frames = [
         "⠋ Preparing your project...", "⠙ Receiving ZIP archive...",
-        "⠹ Extracting project files...", "⠸ Merging CSS and JS...",
+        "⠹ Extracting project files...", "⠸ Inlining CSS and assets...",
         "⠼ Building standalone HTML...", "⠴ Finalizing output...",
     ]
     with tempfile.TemporaryDirectory(prefix="matrix_upload_") as td:
@@ -857,7 +860,8 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
                     caption=(
                         "✨ MATRIX PREMIUM\n"
                         "✅ SINGLE HTML READY\n"
-                        "🧩 Full HTML + CSS + JS inline"
+                        "🧩 Full HTML + CSS + JS inline\n\n"
+                        "⚠️ <b>Note:</b> Telegram in-app browser me React/Vite apps kabhi kabhi blank dikh sakte hain. Isko <b>Chrome</b> me open karein."
                     ),
                 )
             await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -904,7 +908,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=join_keyboard(), parse_mode="HTML"
         )
         return
-
+        
     await update.message.reply_text(
         f"╔════════════════════╗\n"
         f"   ✦ <b>{BRAND}</b> ✦\n"
@@ -912,7 +916,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🚀 <b>ALL-IN-ONE WEBSITE TOOLKIT</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "🌐 <b>Link → ZIP</b> — website backup\n"
-        "📦 <b>ZIP → HTML</b> — HTML + CSS + JS merge\n"
+        "📦 <b>ZIP → HTML</b> — project assets inline\n"
         "⚡ <b>Link → HTML</b> — direct single HTML conversion\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Neeche menu se feature select karein.",
@@ -957,7 +961,7 @@ def main():
         .post_init(post_init)
         .build()
     )
-
+    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(button_router))
@@ -968,7 +972,7 @@ def main():
     if RENDER_EXTERNAL_URL:
         print(f"Starting bot in WEBHOOK mode on {RENDER_EXTERNAL_URL}...")
         webhook_path = "matrix-telegram"
-
+        
         app.run_webhook(
             listen="0.0.0.0",
             port=PORT,
