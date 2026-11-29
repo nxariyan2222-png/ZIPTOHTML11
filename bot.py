@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # 𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈 — Ultimate Website-to-ZIP & ZIP-to-HTML Bot
-# Features: Vite Chunks Support, React Router Fix, Code-Only Asset Inlining.
+# Clean build: JS + CSS + HTML ko simple inline karke single HTML banata hai.
+# Koi routing patch, koi fetch hijack, koi import map, koi extra script nahi.
 
 import asyncio
 import ipaddress
@@ -129,7 +130,6 @@ def fetch_public(url):
     raise ValueError("Too many redirects")
 
 def local_path(url, host, content_type=""):
-    """Preserve real asset extensions; extensionless URLs use their MIME type."""
     p = urlparse(url)
     path = unquote(p.path or "/")
     if path.endswith("/"):
@@ -221,7 +221,13 @@ def build_zip(start_url, zip_base, work_dir):
     return zip_path, len(saved)
 
 
-# ================= ZIP TO SINGLE HTML (CODE-ONLY INLINING) =================
+# ================= ZIP → SINGLE HTML (SIMPLE MERGE) =================
+# Sirf teen kaam karta hai:
+#   1. <link rel=stylesheet href=...>  →  <style> ... </style>
+#   2. <script src=...>                →  <script> ... </script>
+#   3. <iframe src=page.html>          →  <iframe srcdoc="..."> (recursive)
+# Baaki koi extra script, koi import map, koi routing patch NAHI.
+
 def extract_project_zip(zip_path, root):
     total = 0
     with zipfile.ZipFile(zip_path) as zf:
@@ -254,90 +260,56 @@ def local_asset(base_dir, value, root):
         path = (base_dir / decoded).resolve()
     return path if path.is_file() and (path == root or root in path.parents) else None
 
-def inline_css_assets(css, css_path, root, seen=None):
-    """Recursively inline @import'd CSS.
-
-    Only .css / .js / .html are ever embedded in the single HTML output — image
-    and font url() references are intentionally left untouched so no pictures
-    or other binaries get base64-bloated into the file.
-    """
+def inline_css_imports(css, css_path, root, seen=None):
+    """Sirf @import 'x.css' ko merge karta hai. url(...) ko chhedta nahi."""
     seen = seen or set()
     import_re = re.compile(r"""@import\s+(?:url\()?["']?([^"')\s;]+)["']?\)?\s*;""", re.I)
     def replace_import(match):
         asset = local_asset(css_path.parent, match.group(1), root)
         if not asset or asset.suffix.lower() != ".css" or asset in seen:
-            return match.group(0)
+            return ""
         seen.add(asset)
-        return inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, root, seen)
+        return inline_css_imports(asset.read_text("utf-8", errors="replace"), asset, root, seen)
     return import_re.sub(replace_import, css)
 
-class SingleHTMLInliner(HTMLParser):
-    def __init__(self, source, entry, root, depth=0, asset_map=None, import_map=None):
+class SimpleHTMLMerger(HTMLParser):
+    """HTML + CSS + JS ko simply ek file mein merge karta hai."""
+    def __init__(self, source, entry, root, depth=0):
         super().__init__(convert_charrefs=False)
         self.entry, self.root, self.output = entry, root, []
         self.depth = depth
-        self.asset_map = asset_map or {}
-        self.import_map = import_map or {}
         self.feed(source)
+
+    def _attr_str(self, attrs):
+        return "".join(
+            (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
+            if v is not None else " " + k for k, v in attrs
+        )
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         tag_lower = tag.lower()
 
-        # Recursively inline local iframe HTML (only .html / .htm pages).
-        # A depth limit prevents circular iframe references.
-        if tag_lower == "iframe" and values.get("src") and self.depth < 8:
-            iframe_page = local_asset(self.entry.parent, values["src"], self.root)
-            if iframe_page and iframe_page.suffix.lower() in (".html", ".htm"):
-                try:
-                    child = SingleHTMLInliner(
-                        iframe_page.read_text("utf-8", errors="replace"),
-                        iframe_page, self.root, self.depth + 1,
-                        self.asset_map, self.import_map,
-                    )
-                    child_html = "".join(child.output)
-                    bridge = "<script>window.__ASSET_MAP__=" + json.dumps(self.asset_map) + r""";
-(function(){var f=window.fetch;window.fetch=function(i,o){var u=typeof i==="string"?i:i.url;return f.call(this,window.__ASSET_MAP__[u]||u,o)};
-var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=window.__ASSET_MAP__[u]||u;return x.apply(this,arguments)};})();</script>"""
-                    if self.import_map:
-                        bridge = '<script type="importmap">' + json.dumps({"imports": self.import_map}) + "</script>" + bridge
-                    if re.search(r"</head\\s*>", child_html, re.I):
-                        child_html = re.sub(r"</head\\s*>", lambda m: bridge + m.group(0), child_html, count=1, flags=re.I)
-                    else:
-                        child_html = "<head>" + bridge + "</head>" + child_html
-                    values.pop("src", None)
-                    values["srcdoc"] = child_html
-                except Exception:
-                    pass
-
-        # Ignore Vite modulepreload — nothing to preload in single HTML
-        if tag_lower == "link" and values.get("rel") == "modulepreload":
-            return
-
-        if tag_lower == "link" and values.get("href"):
+        # --- 1. <link rel="stylesheet">  →  inline <style> ---
+        if tag_lower == "link":
             rel = values.get("rel", "").lower()
             href_val = values.get("href", "")
             if "stylesheet" in rel:
                 asset = local_asset(self.entry.parent, href_val, self.root)
                 if asset and asset.suffix.lower() == ".css":
-                    css = inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, self.root)
+                    css = inline_css_imports(
+                        asset.read_text("utf-8", errors="replace"), asset, self.root
+                    )
                     self.output.append("<style>\n" + css + "\n</style>")
-                    return
-                if href_val.startswith("data:"):
-                    pass  # already inline — let it through unchanged
-                else:
-                    return  # drop external / non-CSS stylesheet
-            # Drop remaining resource-loading link tags (icons, fonts, manifests, preloads).
-            if any(tok in rel for tok in (
-                "icon", "preload", "prefetch", "preconnect", "dns-prefetch",
-                "manifest", "apple-touch", "mask-icon", "font", "alternate",
-            )):
                 return
+            # doosre link tags (icon/preload/manifest/font) drop
+            return
 
+        # --- 2. <script src="...js">  →  inline <script> ---
         if tag_lower == "script" and values.get("src"):
             asset = local_asset(self.entry.parent, values["src"], self.root)
             if asset and asset.suffix.lower() in (".js", ".mjs"):
-                attrs_text = "".join(
+                js_attrs = "".join(
                     ' %s="%s"' % (k, v)
                     for k, v in attrs
                     if k.lower() not in ("src", "defer", "async", "crossorigin", "integrity")
@@ -345,11 +317,24 @@ var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){
                 )
                 js_text = asset.read_text("utf-8", errors="replace")
                 js_text = re.sub(r"</script", r"<\\/script", js_text, flags=re.I)
-                self.output.append("<script%s>\n%s\n</script>" % (attrs_text, js_text))
-                return
+                self.output.append("<script%s>\n%s\n</script>" % (js_attrs, js_text))
+            return
 
-        # ONLY .js / .css / .html are embedded. Strip image & media source refs so
-        # the browser never tries to load or fetch pictures, fonts, or other binaries.
+        # --- 3. <iframe src="page.html">  →  srcdoc recursively ---
+        if tag_lower == "iframe" and values.get("src") and self.depth < 8:
+            page = local_asset(self.entry.parent, values["src"], self.root)
+            if page and page.suffix.lower() in (".html", ".htm"):
+                try:
+                    child = SimpleHTMLMerger(
+                        page.read_text("utf-8", errors="replace"),
+                        page, self.root, self.depth + 1,
+                    )
+                    values.pop("src", None)
+                    values["srcdoc"] = "".join(child.output)
+                except Exception:
+                    pass
+
+        # Images / media hata do — sirf JS + CSS + HTML rakhna hai
         MEDIA_SRC_ATTRS = {
             "img": ("src", "srcset"),
             "video": ("src", "poster"),
@@ -364,15 +349,12 @@ var x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){
         if tag_lower == "input" and values.get("type", "").lower() == "image":
             values.pop("src", None)
 
-        attrs_text = "".join(
-            (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
-            if v is not None else " " + k for k, v in values.items()
-        )
-        self.output.append("<%s%s>" % (tag, attrs_text))
+        new_attrs = [(k, v) for k, v in attrs if k in values]
+        self.output.append("<%s%s>" % (tag, self._attr_str(new_attrs)))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
-        self.output.append("</%s>" % tag)
+
     def handle_endtag(self, tag): self.output.append("</%s>" % tag)
     def handle_data(self, data): self.output.append(data)
     def handle_entityref(self, name): self.output.append("&%s;" % name)
@@ -384,32 +366,6 @@ def convert_project_zip(zip_path, output_path):
         root = Path(td) / "project"
         root.mkdir()
         extract_project_zip(zip_path, root)
-
-        # 1. Build asset map for Vite chunks / dynamic imports.
-        #    ONLY .js, .mjs and .css are registered — images/fonts/etc are skipped
-        #    because the user wants a lightweight code-only single HTML file.
-        asset_map = {}
-        import_map = {}
-        for file_path in root.rglob("*"):
-            if not file_path.is_file():
-                continue
-            rel_path = file_path.relative_to(root).as_posix()
-            ext = file_path.suffix.lower()
-            if ext in (".html", ".htm"):
-                continue
-            if ext in (".js", ".mjs"):
-                b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                js_uri = f"data:text/javascript;base64,{b64}"
-                for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
-                    asset_map[p] = js_uri
-                    import_map[p] = js_uri
-            elif ext == ".css":
-                b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                css_uri = f"data:text/css;base64,{b64}"
-                for p in [rel_path, "/" + rel_path, "./" + rel_path, file_path.name, "./" + file_path.name]:
-                    asset_map[p] = css_uri
-
-        import_map_tag = f'<script type="importmap">\n{json.dumps({"imports": import_map})}\n</script>\n' if import_map else ""
 
         all_html = list(root.rglob("*.html")) + list(root.rglob("*.htm"))
         if not all_html:
@@ -424,109 +380,11 @@ def convert_project_zip(zip_path, output_path):
         entry = all_html[0]
         site_root = root.resolve()
 
-        parser = SingleHTMLInliner(
-            entry.read_text("utf-8", errors="replace"), entry, site_root,
-            asset_map=asset_map, import_map=import_map,
+        merger = SimpleHTMLMerger(
+            entry.read_text("utf-8", errors="replace"),
+            entry, site_root,
         )
-        result = "".join(parser.output)
-
-        # 2. Router + fetch/XHR hijack (JS chunks only, no image patching).
-        routing_fix = f"""
-        <script>
-        window.__ASSET_MAP__ = {json.dumps(asset_map)};
-        (function() {{
-            var origFetch = window.fetch;
-            window.fetch = function(input, init) {{
-                var url = typeof input === 'string' ? input : input.url;
-                if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
-                    return origFetch(window.__ASSET_MAP__[url], init);
-                }}
-                return origFetch.apply(this, arguments);
-            }};
-
-            var origXHR = window.XMLHttpRequest.prototype.open;
-            window.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {{
-                if (window.__ASSET_MAP__ && window.__ASSET_MAP__[url]) {{
-                    arguments[1] = window.__ASSET_MAP__[url];
-                }}
-                return origXHR.apply(this, arguments);
-            }};
-
-            var isLocal = window.location.protocol === 'file:' || window.location.protocol === 'content:';
-            if (isLocal) {{
-                if (!window.location.hash) {{
-                    try {{ window.location.hash = '#/'; }} catch(e) {{}}
-                }}
-                try {{
-                    var loc = window.location;
-                    var proto = Object.getPrototypeOf(loc);
-                    var pathnameDesc = Object.getOwnPropertyDescriptor(proto, 'pathname');
-                    if (pathnameDesc && pathnameDesc.get) {{
-                        Object.defineProperty(proto, 'pathname', {{
-                            configurable: true,
-                            get: function() {{
-                                var hash = window.location.hash;
-                                if (hash && hash.startsWith('#')) {{
-                                    var path = hash.substring(1);
-                                    return path.startsWith('/') ? path : '/' + path;
-                                }}
-                                return '/';
-                            }}
-                        }});
-                    }}
-                }} catch (e) {{}}
-
-                var origPush = history.pushState;
-                var origReplace = history.replaceState;
-                history.pushState = function(state, title, url) {{
-                    if (url && url.startsWith('/') && !url.startsWith('//')) {{
-                        window.location.hash = url;
-                        window.dispatchEvent(new PopStateEvent('popstate', {{ state: state }}));
-                    }} else {{
-                        origPush.apply(history, arguments);
-                    }}
-                }};
-                history.replaceState = function(state, title, url) {{
-                    if (url && url.startsWith('/') && !url.startsWith('//')) {{
-                        var newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname + window.location.search + '#' + url;
-                        try {{ origReplace.call(history, state, title, newUrl); }} catch(e) {{}}
-                    }} else {{
-                        origReplace.apply(history, arguments);
-                    }}
-                }};
-                window.addEventListener('hashchange', function() {{
-                    window.dispatchEvent(new PopStateEvent('popstate', {{ state: null }}));
-                }});
-                document.addEventListener('click', function(e) {{
-                    var a = e.target.closest('a');
-                    if (a) {{
-                        var href = a.getAttribute('href');
-                        if (href && href.startsWith('/') && !href.startsWith('//')) {{
-                            e.preventDefault();
-                            window.location.hash = href;
-                        }}
-                    }}
-                }}, true);
-            }}
-        }})();
-        </script>
-        <base href="./">
-        """
-
-        head_injection = import_map_tag + routing_fix
-
-        if re.search(r"<head\s*>", result, re.I):
-            result = re.sub(r"<head\s*>", lambda m: "<head>\n" + head_injection, result, count=1, flags=re.I)
-        elif re.search(r"<html\s*>", result, re.I):
-            result = re.sub(r"<html\s*>", lambda m: "<html>\n<head>\n" + head_injection + "</head>", result, count=1, flags=re.I)
-        else:
-            result = head_injection + result
-
-        marker = '<script>window.MATRIX_KEY = "MATRIX";</script>'
-        if re.search(r"</head\s*>", result, re.I):
-            result = re.sub(r"</head\s*>", lambda m: marker + "\n</head>", result, count=1, flags=re.I)
-        else:
-            result = marker + result
+        result = "".join(merger.output)
 
         Path(output_path).write_text(result, encoding="utf-8")
 
@@ -603,7 +461,6 @@ async def require_membership(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return False
 
 async def handle_extract_zip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Download the delivered ZIP, extract it and send every file to user + owner."""
     query = update.callback_query
     if not query:
         return
@@ -750,7 +607,6 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("👑 <b>BOT OWNER</b>\nSupport ke liye channel join karein.", reply_markup=main_keyboard(), parse_mode="HTML")
 
 async def owner_log(context, user, operation, details, result_path=None, result_name=None):
-    """Send a usage audit to the configured owner; include file result when present."""
     if not user:
         return
     username = f"@{user.username}" if user.username else "(no username)"
@@ -776,7 +632,6 @@ async def owner_log(context, user, operation, details, result_path=None, result_
         print(f"Owner report delivery failed for user {user.id}: {exc}")
 
 async def process_link_job(context, message, user, start_url, mode):
-    """Run the chosen link conversion and keep a polished live status visible."""
     now = time.time()
     if now - last_request.get(user.id, 0) < USER_COOLDOWN:
         await message.reply_text("⏳ Please 20 seconds wait karke dobara try karein.")
@@ -810,7 +665,7 @@ async def process_link_job(context, message, user, start_url, mode):
                         f"✅ SINGLE HTML READY\n"
                         f"🌐 {start_url}\n"
                         f"📁 Source files: {count}\n"
-                        f"🧩 Only .js / .css / .html embedded"
+                        f"🧩 Clean merge: HTML + CSS + JS"
                     ),
                 )
             await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -932,7 +787,7 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     frames = [
         "⠋ Preparing your project...", "⠙ Receiving ZIP archive...",
-        "⠹ Extracting project files...", "⠸ Inlining CSS and JS...",
+        "⠹ Extracting project files...", "⠸ Merging CSS and JS...",
         "⠼ Building standalone HTML...", "⠴ Finalizing output...",
     ]
     with tempfile.TemporaryDirectory(prefix="matrix_upload_") as td:
@@ -953,8 +808,7 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
                     caption=(
                         "✨ MATRIX PREMIUM\n"
                         "✅ SINGLE HTML READY\n"
-                        "🧩 Only .js / .css / .html embedded\n"
-                        "404 routing patch included where supported."
+                        "🧩 Clean merge: HTML + CSS + JS"
                     ),
                 )
             await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -1009,7 +863,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🚀 <b>ALL-IN-ONE WEBSITE TOOLKIT</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "🌐 <b>Link → ZIP</b> — website backup\n"
-        "📦 <b>ZIP → HTML</b> — project assets inline\n"
+        "📦 <b>ZIP → HTML</b> — HTML + CSS + JS merge\n"
         "⚡ <b>Link → HTML</b> — direct single HTML conversion\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Neeche menu se feature select karein.",
