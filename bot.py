@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # 𝑴𝑨𝑻𝑹𝑰𝑿 𝑴𝑶𝑫𝑺 📈 — Ultimate Website-to-ZIP & ZIP-to-HTML Bot
-# Images strip, baaki sab kuch use (JS / CSS / HTML / Fonts / JSON / SVG / etc).
+# 100% Self-Contained Single HTML: JS imports rewritten to data URIs recursively,
+# CSS inlined, fonts embedded, images stripped, React Router patched for file://.
 
 import asyncio
 import ipaddress
@@ -14,11 +15,8 @@ import time
 import zipfile
 import base64
 import mimetypes
-import html as html_lib
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urldefrag, unquote
-from urllib.request import Request
-from urllib.error import URLError
 from html.parser import HTMLParser
 
 import requests
@@ -51,21 +49,12 @@ last_request = {}
 MAX_UPLOAD_ZIP = 19 * 1024 * 1024
 MAX_UNPACKED_BYTES = 150 * 1024 * 1024
 
-# --- Asset categories ---
-# Raster images: fully stripped (transparent placeholder)
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
-              ".avif", ".tiff", ".tif", ".heic", ".heif", ".jfif"}
-# Media: strip from HTML tags, include in asset map only if small
-MEDIA_EXTS = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".avi",
-              ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"}
-# Fonts: base64 inline
-FONT_EXTS = {".woff", ".woff2", ".ttf", ".otf", ".eot"}
-
-MEDIA_ASSET_LIMIT = 500 * 1024  # 500 KB max per media file in asset map
-
-# 1x1 transparent GIF data URI - placeholder for stripped images
 TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
+IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".avif", ".tiff", ".tif", ".heic", ".heif", ".jfif", ".svg",
+}
 
 # ================= WEBSITE TO ZIP LOGIC =================
 class LinkParser(HTMLParser):
@@ -236,7 +225,7 @@ def build_zip(start_url, zip_base, work_dir):
     return zip_path, len(saved)
 
 
-# ================= ZIP → SINGLE HTML =================
+# ================= ZIP → 100% STANDALONE SINGLE HTML =================
 def extract_project_zip(zip_path, root):
     total = 0
     with zipfile.ZipFile(zip_path) as zf:
@@ -256,244 +245,354 @@ def extract_project_zip(zip_path, root):
                 with zf.open(item) as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
 
-def local_asset(base_dir, value, root):
-    value = (value or "").strip()
-    if not value or value.startswith(("#", "data:", "blob:", "http:", "https:", "//", "javascript:", "mailto:")):
+
+def resolve_spec(spec, current_file, root):
+    """Resolve a module/asset specifier to an absolute file path inside root."""
+    if not spec:
         return None
-    value = value.split("#", 1)[0].split("?", 1)[0]
-    decoded = unquote(value)
-    if decoded.startswith("/"):
-        decoded = decoded.lstrip("/")
-        path = (root / decoded).resolve()
+    spec = spec.strip()
+    if spec.startswith(("data:", "http:", "https:", "//", "blob:", "#", "javascript:", "mailto:")):
+        return None
+    # Strip query + fragment
+    clean = spec.split("#", 1)[0].split("?", 1)[0]
+    if not clean:
+        return None
+
+    if clean.startswith("/"):
+        candidate = (root / clean.lstrip("/")).resolve()
+    elif clean.startswith("./") or clean.startswith("../"):
+        candidate = (current_file.parent / clean).resolve()
     else:
-        path = (base_dir / decoded).resolve()
-    return path if path.is_file() and (path == root or root in path.parents) else None
+        # Bare specifier (npm package) — can't resolve without node_modules
+        return None
 
-def file_to_data_uri(path):
-    mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    return "data:%s;base64,%s" % (mime, base64.b64encode(path.read_bytes()).decode("ascii"))
+    # Security: must remain inside root
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError:
+        return None
 
-def inline_css_assets(css, css_path, root, seen=None):
-    """Merge @import'd CSS, base64 fonts, transparent images. Baaki as-is."""
-    seen = seen or set()
+    if candidate.is_file():
+        return candidate
 
-    import_re = re.compile(r"""@import\s+(?:url\()?["']?([^"')\s;]+)["']?\)?\s*;""", re.I)
-    def replace_import(match):
-        asset = local_asset(css_path.parent, match.group(1), root)
-        if not asset or asset.suffix.lower() != ".css" or asset in seen:
+    # Try adding common extensions if no suffix
+    if not candidate.suffix:
+        for ext in (".js", ".mjs", ".css", ".json"):
+            alt = candidate.parent / (candidate.name + ext)
+            if alt.is_file():
+                return alt
+
+    return None
+
+
+# --- JS import rewriting ---
+RE_FROM = re.compile(r"""(?P<pre>\bfrom\s+)(?P<q>['"])(?P<spec>[^'"]+)(?P=q)""")
+RE_DYN = re.compile(r"""(?P<pre>\bimport\s*\(\s*)(?P<q>['"])(?P<spec>[^'"]+)(?P=q)(?P<post>\s*\))""")
+RE_SIDE = re.compile(r"""(?P<pre>(?:^|[;{}\s])import\s+)(?P<q>['"])(?P<spec>[^'"]+)(?P=q)""", re.MULTILINE)
+
+
+def encode_js(path, root, cache, active):
+    """Encode a JS file as data: URI with imports recursively rewritten."""
+    path = path.resolve()
+    if path in cache:
+        return cache[path]
+    if path in active:
+        return None  # circular — leave as-is (may fail, but prevents infinite loop)
+    active.add(path)
+    try:
+        try:
+            content = path.read_text("utf-8", errors="replace")
+        except Exception:
+            return None
+        content = rewrite_js_content(content, path, root, cache, active)
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        uri = f"data:text/javascript;base64,{b64}"
+        cache[path] = uri
+        return uri
+    finally:
+        active.discard(path)
+
+
+def rewrite_js_content(content, current_file, root, cache, active):
+    def make_repl():
+        def repl(m):
+            spec = m.group("spec")
+            target = resolve_spec(spec, current_file, root)
+            if not target:
+                return m.group(0)
+            if target.suffix.lower() not in (".js", ".mjs"):
+                return m.group(0)
+            uri = encode_js(target, root, cache, active)
+            if not uri:
+                return m.group(0)
+            return f'{m.group("pre")}{m.group("q")}{uri}{m.group("q")}'
+        return repl
+
+    content = RE_FROM.sub(make_repl(), content)
+    content = RE_DYN.sub(make_repl(), content)
+    content = RE_SIDE.sub(make_repl(), content)
+    return content
+
+
+# --- CSS rewriting ---
+RE_CSS_IMPORT = re.compile(r"""@import\s+(?:url\(\s*)?(['"]?)([^)'";\s]+)\1\s*\)?\s*;?""", re.I)
+RE_CSS_URL = re.compile(r"""url\(\s*(['"]?)([^)'"]+)\1\s*\)""", re.I)
+
+
+def rewrite_css_content(content, current_file, root, cache, active):
+    def repl_import(m):
+        spec = m.group(2)
+        target = resolve_spec(spec, current_file, root)
+        if not target or target.suffix.lower() != ".css":
             return ""
-        seen.add(asset)
-        return inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, root, seen)
-    css = import_re.sub(replace_import, css)
+        if target in active:
+            return ""
+        active.add(target)
+        try:
+            inner = target.read_text("utf-8", errors="replace")
+            inner = rewrite_css_content(inner, target, root, cache, active)
+        except Exception:
+            return ""
+        finally:
+            active.discard(target)
+        return inner
 
-    url_re = re.compile(r"""url\(\s*(["']?)(.*?)\1\s*\)""", re.I)
-    def replace_url(match):
-        ref = match.group(2).strip()
-        if not ref or ref.startswith(("data:", "blob:", "http:", "https:", "//", "#")):
-            return match.group(0)
-        asset = local_asset(css_path.parent, ref, root)
-        if not asset:
-            return match.group(0)
-        ext = asset.suffix.lower()
-        if ext in IMAGE_EXTS:
+    content = RE_CSS_IMPORT.sub(repl_import, content)
+
+    def repl_url(m):
+        spec = m.group(2).strip()
+        if not spec or spec.startswith(("data:", "blob:", "http:", "https:", "//", "#")):
+            return m.group(0)
+        target = resolve_spec(spec, current_file, root)
+        if not target:
+            return m.group(0)
+        if target.suffix.lower() in IMAGE_EXTS:
             return f'url("{TRANSPARENT_GIF}")'
         try:
-            return 'url("%s")' % file_to_data_uri(asset)
+            mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            return f'url("data:{mime};base64,{b64}")'
         except Exception:
-            return match.group(0)
-    return url_re.sub(replace_url, css)
+            return m.group(0)
 
-def make_bridge_script(asset_map, import_map):
-    """Small runtime bridge: import map + fetch/XHR/Image src overrides."""
-    parts = []
-    if import_map:
-        parts.append('<script type="importmap">' + json.dumps({"imports": import_map}) + '</script>')
-    if asset_map:
-        parts.append(
-            '<script>window.__ASSET_MAP__=' + json.dumps(asset_map) + ';'
-            '(function(){'
-            'var f=window.fetch;'
-            'window.fetch=function(i,o){'
-            'var u=typeof i==="string"?i:i.url;'
-            'if(window.__ASSET_MAP__&&window.__ASSET_MAP__[u])return f.call(this,window.__ASSET_MAP__[u],o);'
-            'return f.apply(this,arguments)};'
-            'var x=XMLHttpRequest.prototype.open;'
-            'XMLHttpRequest.prototype.open=function(m,u){'
-            'if(window.__ASSET_MAP__&&window.__ASSET_MAP__[u])arguments[1]=window.__ASSET_MAP__[u];'
-            'return x.apply(this,arguments)};'
-            'try{'
-            'var d=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,"src");'
-            'if(d&&d.set){'
-            'Object.defineProperty(HTMLImageElement.prototype,"src",{'
-            'set:function(v){'
-            'if(window.__ASSET_MAP__&&window.__ASSET_MAP__[v])d.set.call(this,window.__ASSET_MAP__[v]);'
-            'else d.set.call(this,v)},'
-            'get:d.get'
-            '})}}catch(e){}'
-            '})();</script>'
-        )
-    return "".join(parts)
+    return RE_CSS_URL.sub(repl_url, content)
 
-class SingleHTMLInliner(HTMLParser):
-    def __init__(self, source, entry, root, depth=0, asset_map=None, import_map=None):
+
+class HTMLInliner(HTMLParser):
+    def __init__(self, entry, root, js_cache, active, depth=0):
         super().__init__(convert_charrefs=False)
-        self.entry, self.root, self.output = entry, root, []
+        self.entry = entry
+        self.root = root
+        self.js_cache = js_cache
+        self.active = active
         self.depth = depth
-        self.asset_map = asset_map or {}
-        self.import_map = import_map or {}
+        self.output = []
+        try:
+            source = entry.read_text("utf-8", errors="replace")
+        except Exception:
+            source = ""
         self.feed(source)
+
+    def _attr_out(self, items):
+        parts = []
+        for k, v in items:
+            if v is None:
+                parts.append(" " + k)
+            else:
+                v_esc = (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+                parts.append(f' {k}="{v_esc}"')
+        return "".join(parts)
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
-        tag_lower = tag.lower()
+        t = tag.lower()
 
-        # 1. Recursive iframe inline
-        if tag_lower == "iframe" and values.get("src") and self.depth < 8:
-            iframe_page = local_asset(self.entry.parent, values["src"], self.root)
-            if iframe_page and iframe_page.suffix.lower() in (".html", ".htm"):
+        # <link rel="stylesheet"> → inline <style>
+        if t == "link":
+            rel = (values.get("rel") or "").lower()
+            href = values.get("href") or ""
+            if "stylesheet" in rel:
+                target = resolve_spec(href, self.entry, self.root)
+                if target and target.suffix.lower() == ".css" and target not in self.active:
+                    self.active.add(target)
+                    try:
+                        css = target.read_text("utf-8", errors="replace")
+                        css = rewrite_css_content(css, target, self.root, self.js_cache, self.active)
+                    except Exception:
+                        css = ""
+                    finally:
+                        self.active.discard(target)
+                    self.output.append("<style>\n" + css + "\n</style>")
+                return
+            # Drop everything else that loads resources
+            if any(x in rel for x in (
+                "icon", "preload", "modulepreload", "prefetch",
+                "preconnect", "dns-prefetch", "manifest", "font",
+                "apple-touch", "mask-icon", "alternate",
+            )):
+                return
+
+        # <script src="..."> → data URI in src
+        if t == "script" and values.get("src"):
+            target = resolve_spec(values["src"], self.entry, self.root)
+            if target and target.suffix.lower() in (".js", ".mjs"):
+                uri = encode_js(target, self.root, self.js_cache, self.active)
+                if uri:
+                    values["src"] = uri
+                else:
+                    return  # couldn't encode — drop script (better than broken)
+            else:
+                return  # external src — drop to keep 100% offline
+
+        # <iframe src="page.html"> → srcdoc recursive inline
+        if t == "iframe" and values.get("src") and self.depth < 5:
+            target = resolve_spec(values["src"], self.entry, self.root)
+            if target and target.suffix.lower() in (".html", ".htm"):
                 try:
-                    child = SingleHTMLInliner(
-                        iframe_page.read_text("utf-8", errors="replace"),
-                        iframe_page, self.root, self.depth + 1,
-                        self.asset_map, self.import_map,
-                    )
-                    child_html = "".join(child.output)
-                    bridge = make_bridge_script(self.asset_map, self.import_map)
-                    if re.search(r"</head\s*>", child_html, re.I):
-                        child_html = re.sub(r"</head\s*>", lambda m: bridge + m.group(0), child_html, count=1, flags=re.I)
-                    else:
-                        child_html = "<head>" + bridge + "</head>" + child_html
-                    values.pop("src", None)
-                    values["srcdoc"] = child_html
+                    sub = HTMLInliner(target, self.root, self.js_cache, self.active, self.depth + 1)
+                    values.pop("src")
+                    values["srcdoc"] = "".join(sub.output)
                 except Exception:
                     pass
 
-        # 2. Drop modulepreload
-        if tag_lower == "link" and values.get("rel") == "modulepreload":
-            return
-
-        # 3. Stylesheet link → inline <style>
-        if tag_lower == "link" and values.get("href"):
-            asset = local_asset(self.entry.parent, values["href"], self.root)
-            if asset and "stylesheet" in values.get("rel", "").lower() and asset.suffix.lower() == ".css":
-                css = inline_css_assets(asset.read_text("utf-8", errors="replace"), asset, self.root)
-                self.output.append("<style>\n" + css + "\n</style>")
-                return
-            if any(tok in values.get("rel", "").lower() for tok in
-                   ("icon", "preload", "prefetch", "preconnect", "dns-prefetch",
-                    "manifest", "apple-touch", "mask-icon", "font", "alternate")):
-                return
-
-        # 4. Script src → inline <script>
-        if tag_lower == "script" and values.get("src"):
-            asset = local_asset(self.entry.parent, values["src"], self.root)
-            if asset and asset.suffix.lower() in (".js", ".mjs"):
-                attrs_text = "".join(
-                    ' %s="%s"' % (k, v)
-                    for k, v in attrs
-                    if k.lower() not in ("src", "defer", "async", "crossorigin", "integrity")
-                    and v is not None
-                )
-                js_text = asset.read_text("utf-8", errors="replace")
-                js_text = re.sub(r"</script", r"<\\/script", js_text, flags=re.I)
-                self.output.append("<script%s>\n%s\n</script>" % (attrs_text, js_text))
-                return
-
-        # 5. Strip image/media tags (no broken icons, no loading)
-        if tag_lower == "img":
+        # Strip images & media (replace with transparent so layout stays, no broken icon)
+        if t == "img":
             values["src"] = TRANSPARENT_GIF
             values.pop("srcset", None)
-        elif tag_lower == "video":
-            values.pop("src", None)
-            if values.get("poster"): values["poster"] = TRANSPARENT_GIF
-        elif tag_lower == "audio":
-            values.pop("src", None)
-        elif tag_lower == "source":
+        elif t == "source":
             values.pop("src", None)
             values.pop("srcset", None)
-        elif tag_lower == "track":
+        elif t in ("video", "audio", "embed"):
             values.pop("src", None)
-        elif tag_lower == "embed":
+            if t == "video" and values.get("poster"):
+                values["poster"] = TRANSPARENT_GIF
+        elif t == "track":
             values.pop("src", None)
-        elif tag_lower == "object":
+        elif t == "object":
             values.pop("data", None)
-        elif tag_lower == "input" and values.get("type", "").lower() == "image":
+        elif t == "input" and (values.get("type") or "").lower() == "image":
             values["src"] = TRANSPARENT_GIF
 
-        # 6. Rewrite inline style="...url(...)..." attribute
-        if "style" in values and "url(" in (values["style"] or "").lower():
+        # Rewrite any inline style="...url(...)..." attributes
+        if "style" in values and "url(" in (values.get("style") or "").lower():
             try:
-                values["style"] = inline_css_assets(values["style"], self.entry, self.root)
+                values["style"] = rewrite_css_content(
+                    values["style"], self.entry, self.root, self.js_cache, self.active
+                )
             except Exception:
                 pass
 
-        attrs_text = "".join(
-            (' %s="%s"' % (k, (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")))
-            if v is not None else " " + k for k, v in values.items()
-        )
-        self.output.append("<%s%s>" % (tag, attrs_text))
+        self.output.append("<%s%s>" % (tag, self._attr_out(list(values.items()))))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
         self.output.append("</%s>" % tag)
-    def handle_endtag(self, tag): self.output.append("</%s>" % tag)
-    def handle_data(self, data): self.output.append(data)
-    def handle_entityref(self, name): self.output.append("&%s;" % name)
-    def handle_charref(self, name): self.output.append("&#%s;" % name)
-    def handle_comment(self, data): self.output.append("<!--%s-->" % data)
+
+    def handle_endtag(self, tag):
+        self.output.append("</%s>" % tag)
+    def handle_data(self, data):
+        self.output.append(data)
+    def handle_entityref(self, name):
+        self.output.append("&%s;" % name)
+    def handle_charref(self, name):
+        self.output.append("&#%s;" % name)
+    def handle_comment(self, data):
+        self.output.append("<!--%s-->" % data)
+
+
+def build_asset_map(root):
+    """Path → data URI for runtime fetch() of non-module assets (images → transparent)."""
+    asset_map = {}
+    for fp in root.rglob("*"):
+        if not fp.is_file():
+            continue
+        ext = fp.suffix.lower()
+        if ext in (".html", ".htm", ".js", ".mjs", ".css"):
+            continue
+        rel = fp.relative_to(root).as_posix()
+        variants = [rel, "/" + rel, "./" + rel, fp.name, "./" + fp.name]
+
+        if ext in IMAGE_EXTS:
+            for v in variants:
+                asset_map[v] = TRANSPARENT_GIF
+            continue
+
+        try:
+            mime = mimetypes.guess_type(str(fp))[0] or "application/octet-stream"
+            b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+            uri = f"data:{mime};base64,{b64}"
+            for v in variants:
+                asset_map[v] = uri
+        except Exception:
+            continue
+    return asset_map
+
+
+def build_bridge(asset_map):
+    """Minimal runtime bridge: fetch/XHR override + SPA router for file://."""
+    parts = []
+
+    if asset_map:
+        parts.append(
+            "<script>(function(){"
+            "var m=" + json.dumps(asset_map) + ";"
+            "var of=window.fetch;"
+            "window.fetch=function(i,o){"
+            "var u=typeof i==='string'?i:(i&&i.url);"
+            "if(u&&m[u])return of.call(this,m[u],o);"
+            "return of.apply(this,arguments)};"
+            "var ox=XMLHttpRequest.prototype.open;"
+            "XMLHttpRequest.prototype.open=function(me,url){"
+            "if(url&&m[url])arguments[1]=m[url];"
+            "return ox.apply(this,arguments)};"
+            "})();</script>"
+        )
+
+    # History/SPA router override — only runs in file:// or content:// context
+    parts.append(
+        "<script>(function(){"
+        "var loc=location;"
+        "if(loc.protocol!=='file:'&&loc.protocol!=='content:')return;"
+        "if(!loc.hash){try{history.replaceState(null,'',loc.pathname+loc.search+'#/')}catch(e){}}"
+        "var op=history.pushState.bind(history);"
+        "var orp=history.replaceState.bind(history);"
+        "history.pushState=function(s,t,u){"
+        "if(u&&typeof u==='string'&&u.charAt(0)==='/'&&u.charAt(1)!=='/'){"
+        "loc.hash=u;window.dispatchEvent(new PopStateEvent('popstate',{state:s}))"
+        "}else{op(s,t,u)}};"
+        "history.replaceState=function(s,t,u){"
+        "if(u&&typeof u==='string'&&u.charAt(0)==='/'&&u.charAt(1)!=='/'){"
+        "try{orp(s,t,loc.pathname+loc.search+'#'+u)}catch(e){}"
+        "}else{orp(s,t,u)}};"
+        "try{"
+        "var p=Object.getPrototypeOf(loc);"
+        "var d=Object.getOwnPropertyDescriptor(p,'pathname');"
+        "if(d&&d.get){"
+        "Object.defineProperty(p,'pathname',{configurable:true,get:function(){"
+        "var h=loc.hash;"
+        "if(h&&h.charAt(0)==='#'){var q=h.substring(1);return q.charAt(0)==='/'?q:'/'+q}"
+        "return '/'}})}}catch(e){}"
+        "window.addEventListener('hashchange',function(){"
+        "window.dispatchEvent(new PopStateEvent('popstate',{state:null}))});"
+        "document.addEventListener('click',function(e){"
+        "var a=e.target.closest&&e.target.closest('a');"
+        "if(!a)return;"
+        "var h=a.getAttribute('href');"
+        "if(h&&h.charAt(0)==='/'&&h.charAt(1)!=='/'){e.preventDefault();loc.hash=h}"
+        "},true);"
+        "})();</script>"
+    )
+
+    return "".join(parts)
+
 
 def convert_project_zip(zip_path, output_path):
     with tempfile.TemporaryDirectory(prefix="matrix_html_") as td:
         root = Path(td) / "project"
         root.mkdir()
         extract_project_zip(zip_path, root)
+        root = root.resolve()
 
-        # Build asset & import maps
-        # Images → transparent GIF | Media → only if small | Baaki sab → actual data URI
-        asset_map = {}
-        import_map = {}
-        for file_path in root.rglob("*"):
-            if not file_path.is_file():
-                continue
-            rel_path = file_path.relative_to(root).as_posix()
-            ext = file_path.suffix.lower()
-            if ext in (".html", ".htm"):
-                continue
-
-            variants = [rel_path, "/" + rel_path, "./" + rel_path,
-                        file_path.name, "./" + file_path.name]
-
-            if ext in IMAGE_EXTS:
-                for p in variants:
-                    asset_map[p] = TRANSPARENT_GIF
-                continue
-
-            if ext in MEDIA_EXTS:
-                try:
-                    if file_path.stat().st_size > MEDIA_ASSET_LIMIT:
-                        continue  # skip big media (would bloat HTML)
-                except Exception:
-                    continue
-                try:
-                    uri = file_to_data_uri(file_path)
-                except Exception:
-                    continue
-                for p in variants:
-                    asset_map[p] = uri
-                continue
-
-            # Everything else (js, css, json, svg, fonts, txt, xml, wasm, etc)
-            try:
-                uri = file_to_data_uri(file_path)
-            except Exception:
-                continue
-            for p in variants:
-                asset_map[p] = uri
-            if ext in (".js", ".mjs"):
-                for p in variants:
-                    import_map[p] = uri
-
-        # Find entry HTML
         all_html = list(root.rglob("*.html")) + list(root.rglob("*.htm"))
         if not all_html:
             raise ValueError("ZIP mein koi HTML page nahi mila.")
@@ -504,26 +603,25 @@ def convert_project_zip(zip_path, output_path):
             return (priority, len(p.relative_to(root).parts), str(p).lower())
 
         all_html.sort(key=entry_rank)
-        entry = all_html[0]
-        site_root = root.resolve()
+        entry = all_html[0].resolve()
 
-        parser = SingleHTMLInliner(
-            entry.read_text("utf-8", errors="replace"), entry, site_root,
-            asset_map=asset_map, import_map=import_map,
-        )
-        result = "".join(parser.output)
+        js_cache = {}
+        active = set()
 
-        # Inject bridge at top of <head>
-        bridge = make_bridge_script(asset_map, import_map)
-        if bridge:
-            if re.search(r"<head\s*>", result, re.I):
-                result = re.sub(r"<head\s*>", lambda m: "<head>\n" + bridge, result, count=1, flags=re.I)
-            elif re.search(r"<html\s*>", result, re.I):
-                result = re.sub(r"<html\s*>", lambda m: "<html>\n<head>" + bridge + "</head>", result, count=1, flags=re.I)
-            else:
-                result = bridge + result
+        inliner = HTMLInliner(entry, root, js_cache, active)
+        html = "".join(inliner.output)
 
-        Path(output_path).write_text(result, encoding="utf-8")
+        asset_map = build_asset_map(root)
+        bridge = build_bridge(asset_map)
+
+        if re.search(r"<head\s*>", html, re.I):
+            html = re.sub(r"<head\s*>", lambda m: m.group(0) + "\n" + bridge, html, count=1, flags=re.I)
+        elif re.search(r"<html\s*>", html, re.I):
+            html = re.sub(r"<html\s*>", lambda m: m.group(0) + "\n<head>" + bridge + "</head>", html, count=1, flags=re.I)
+        else:
+            html = bridge + html
+
+        Path(output_path).write_text(html, encoding="utf-8")
 
 
 # ================= BOT HANDLERS & FORCE JOIN =================
@@ -794,11 +892,11 @@ async def process_link_job(context, message, user, start_url, mode):
                     filename="MATRIX_SINGLE.html",
                     caption=(
                         f"✨ MATRIX PREMIUM\n"
-                        f"✅ SINGLE HTML READY\n"
+                        f"✅ 100% OFFLINE SINGLE HTML READY\n"
                         f"🌐 {start_url}\n"
                         f"📁 Source files: {count}\n"
-                        f"🧩 Images stripped • JS + CSS + HTML + Fonts inline\n\n"
-                        f"⚠️ <b>Note:</b> Telegram in-app browser React/Vite apps ko blank dikha sakta hai. Chrome me open karein."
+                        f"🧩 HTML + CSS + JS fully embedded (images stripped)\n\n"
+                        f"⚠️ <b>Chrome me open karein</b> — Telegram in-app browser SPAs ko blank dikha sakta hai."
                     ),
                 )
             await owner_log(context, user, operation, f"URL: {start_url}\nFiles: {count}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -920,8 +1018,8 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     frames = [
         "⠋ Preparing your project...", "⠙ Receiving ZIP archive...",
-        "⠹ Extracting project files...", "⠸ Merging CSS / JS / Fonts...",
-        "⠼ Building standalone HTML...", "⠴ Finalizing output...",
+        "⠹ Extracting project files...", "⠸ Rewriting JS imports...",
+        "⠼ Inlining CSS + Fonts...", "⠴ Building standalone HTML...",
     ]
     with tempfile.TemporaryDirectory(prefix="matrix_upload_") as td:
         td = Path(td)
@@ -940,9 +1038,9 @@ async def handle_uploaded_zip(update: Update, context: ContextTypes.DEFAULT_TYPE
                     document=f, filename="MATRIX_SINGLE.html",
                     caption=(
                         "✨ MATRIX PREMIUM\n"
-                        "✅ SINGLE HTML READY\n"
-                        "🧩 Images stripped • JS + CSS + HTML + Fonts inline\n\n"
-                        "⚠️ <b>Note:</b> Telegram in-app browser React/Vite apps ko blank dikha sakta hai. Chrome me open karein."
+                        "✅ 100% OFFLINE SINGLE HTML READY\n"
+                        "🧩 HTML + CSS + JS fully embedded (images stripped)\n\n"
+                        "⚠️ <b>Chrome me open karein</b> — Telegram in-app browser SPAs ko blank dikha sakta hai."
                     ),
                 )
             await owner_log(context, user, operation, f"Uploaded file: {doc.file_name}\nStatus: success", html_path, "MATRIX_SINGLE.html")
@@ -997,7 +1095,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🚀 <b>ALL-IN-ONE WEBSITE TOOLKIT</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "🌐 <b>Link → ZIP</b> — website backup\n"
-        "📦 <b>ZIP → HTML</b> — images strip, baaki sab inline\n"
+        "📦 <b>ZIP → HTML</b> — 100% offline single HTML\n"
         "⚡ <b>Link → HTML</b> — direct single HTML conversion\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Neeche menu se feature select karein.",
