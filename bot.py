@@ -55,28 +55,47 @@ TIMEOUT = 20
 USER_AGENT = "Mozilla/5.0 (compatible; MatrixModsWebsiteBackup/3.0)"
 
 class LinkParser(HTMLParser):
-    """Collect page, stylesheet, script, media and lazy-loaded references."""
+    """Collect navigable pages and referenced assets, including extensionless CDN URLs."""
+    ASSET_TAGS = {"img", "script", "source", "video", "audio", "track", "embed", "input"}
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.links = []
+        self.links = []  # (reference, kind): kind is page or asset
+
+    def _add(self, value, kind):
+        if value:
+            value = value.strip()
+            if value:
+                self.links.append((value, kind))
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        for key in ("href", "src", "poster", "data-src", "data-href", "data-url"):
+        tag = tag.lower()
+        rel = set((a.get("rel") or "").lower().split())
+        # hrefs on stylesheet/preload/icon links are assets even without file extensions.
+        href_kind = "asset" if rel.intersection({"stylesheet", "icon", "preload", "modulepreload", "manifest", "apple-touch-icon"}) else "page"
+        if tag == "link" and href_kind == "asset":
+            self._add(a.get("href"), "asset")
+        elif tag == "a" or tag == "area":
+            self._add(a.get("href"), "page")
+        elif a.get("href"):
+            self._add(a.get("href"), "asset" if tag in ("use", "image") else "page")
+
+        for key in ("src", "poster", "data-src", "data-href", "data-url", "data-original", "data-lazy-src"):
             value = a.get(key)
             if value:
-                self.links.append(value.strip())
+                self._add(value, "asset" if tag in self.ASSET_TAGS or key != "src" else "page")
         for key in ("srcset", "data-srcset"):
             if a.get(key):
                 for part in a[key].split(","):
                     bits = part.strip().split()
                     if bits:
-                        self.links.append(bits[0])
+                        self._add(bits[0], "asset")
         if a.get("style"):
-            self.links.extend(re.findall(r"url\(\s*['\"]?([^'\")]+)", a["style"], re.I))
-        if tag.lower() == "meta" and (a.get("property", "").lower() in ("og:image", "og:audio", "og:video") or a.get("name", "").lower() in ("twitter:image",)):
-            if a.get("content"):
-                self.links.append(a["content"].strip())
+            for value in re.findall(r"url\(\s*['\"]?([^'\")]+)", a["style"], re.I):
+                self._add(value, "asset")
+        if tag == "meta" and (a.get("property", "").lower() in ("og:image", "og:audio", "og:video") or a.get("name", "").lower() in ("twitter:image",)):
+            self._add(a.get("content"), "asset")
 
 
 def clean_name(value):
@@ -240,6 +259,8 @@ def _rewrite_html_refs(text, page_url, url_to_rel):
         def handle_entityref(self, name): self.out.append(f"&{name};")
         def handle_charref(self, name): self.out.append(f"&#{name};")
         def handle_comment(self, data): self.out.append(f"<!--{data}-->")
+        def handle_decl(self, decl): self.out.append(f"<!{decl}>")
+        def handle_pi(self, data): self.out.append(f"<?{data}>")
     parser = Rewriter()
     parser.feed(text)
     return "".join(parser.out)
@@ -335,16 +356,20 @@ def build_zip(start_url, zip_base, work_dir):
             if _is_html(final_url, mime):
                 parser = LinkParser()
                 parser.feed(text)
-                for ref in parser.links:
+                for ref, ref_kind in parser.links:
                     absolute = _canonical_ref(final_url, ref)
                     if absolute and absolute not in seen:
                         is_same = urlparse(absolute).netloc.lower() == main_host
-                        # HTML navigation stays same-host; referenced assets may be CDN.
+                        # Same-host navigation can be crawled; external pages are not,
+                        # but explicitly referenced external assets (including extensionless
+                        # Google Fonts/CDN endpoints) are downloaded.
                         path = urlparse(absolute).path.lower()
-                        looks_asset = bool(Path(path).suffix) or any(x in ref.lower() for x in (".js", ".css", ".woff", ".png", ".jpg", ".svg", ".webp", ".ico"))
-                        if is_same:
+                        looks_asset = bool(Path(path).suffix) or any(
+                            x in ref.lower() for x in (".js", ".css", ".woff", ".png", ".jpg", ".svg", ".webp", ".ico")
+                        )
+                        if is_same and ref_kind == "page":
                             queue.append((absolute, "page"))
-                        elif looks_asset:
+                        elif ref_kind == "asset" or (not is_same and looks_asset):
                             queue.append((absolute, "asset"))
                 # Inline style blocks can reference fonts/images; script URLs are scanned separately.
                 for css_block in re.findall(r"<style\b[^>]*>(.*?)</style\s*>", text, re.I | re.S):
@@ -407,7 +432,7 @@ def build_zip(start_url, zip_base, work_dir):
     readme.write_text(
         f"{BRAND}\nWEBSITE TO ZIP BACKUP\n\nSource: {start_url}\n"
         f"Files downloaded: {len(saved)}\nTotal downloaded: {total_bytes} bytes\n"
-        "Includes discoverable same-domain pages and referenced public CDN assets.\n"
+        "Includes discoverable same-domain pages and referenced public CDN assets, including extensionless stylesheet/font endpoints.\n"
         "Private, login-protected, server-side and browser-generated resources may not be accessible.\n",
         encoding="utf-8"
     )
