@@ -39,74 +39,82 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 
-MAX_FILES = 100
-MAX_FILE_BYTES = 3 * 1024 * 1024
-MAX_TOTAL_BYTES = 35 * 1024 * 1024
-MAX_ZIP_BYTES = 45 * 1024 * 1024
-TIMEOUT = 15
 USER_COOLDOWN = 20
-USER_AGENT = "Mozilla/5.0 (compatible; MatrixModsWebsiteBackup/2.0)"
 last_request = {}
 
 MAX_UPLOAD_ZIP = 19 * 1024 * 1024
 MAX_UNPACKED_BYTES = 150 * 1024 * 1024
 
-# ================= WEBSITE TO ZIP LOGIC (Unchanged) =================
+# ================= WEBSITE TO ZIP LOGIC =================
+# Public-site backup crawler. Same-origin pages + referenced public CDN assets.
+MAX_FILES = 500
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_TOTAL_BYTES = 100 * 1024 * 1024
+MAX_ZIP_BYTES = 45 * 1024 * 1024
+TIMEOUT = 20
+USER_AGENT = "Mozilla/5.0 (compatible; MatrixModsWebsiteBackup/3.0)"
+
 class LinkParser(HTMLParser):
+    """Collect page, stylesheet, script, media and lazy-loaded references."""
     def __init__(self):
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.links = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        for key in ("href", "src", "poster"):
+        for key in ("href", "src", "poster", "data-src", "data-href", "data-url"):
+            value = a.get(key)
+            if value:
+                self.links.append(value.strip())
+        for key in ("srcset", "data-srcset"):
             if a.get(key):
-                self.links.append(a[key])
-        if a.get("srcset"):
-            for part in a["srcset"].split(","):
-                candidate = part.strip().split()
-                if candidate:
-                    self.links.append(candidate[0])
+                for part in a[key].split(","):
+                    bits = part.strip().split()
+                    if bits:
+                        self.links.append(bits[0])
+        if a.get("style"):
+            self.links.extend(re.findall(r"url\(\s*['\"]?([^'\")]+)", a["style"], re.I))
+        if tag.lower() == "meta" and (a.get("property", "").lower() in ("og:image", "og:audio", "og:video") or a.get("name", "").lower() in ("twitter:image",)):
+            if a.get("content"):
+                self.links.append(a["content"].strip())
+
 
 def clean_name(value):
     value = re.sub(r"[^\w.-]+", "_", value.strip(), flags=re.UNICODE)
     return value.strip("._")[:55] or "website_backup"
 
+
 def safe_public_url(url):
-    url, _ = urldefrag(url.strip())
-    p = urlparse(url)
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return None
-    if p.username or p.password:
-        return None
+    """Allow only public HTTP(S) destinations; validate every redirect target too."""
     try:
-        port = p.port
-        if port and not (1 <= port <= 65535):
+        url, _ = urldefrag(url.strip())
+        p = urlparse(url)
+        if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
             return None
+        port = p.port or (443 if p.scheme == "https" else 80)
         host = p.hostname.encode("idna").decode("ascii")
-        addresses = socket.getaddrinfo(host, port or (443 if p.scheme == "https" else 80))
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         if not addresses:
             return None
         for item in addresses:
-            ip = ipaddress.ip_address(item[4][0])
+            ip = ipaddress.ip_address(item[4][0].split("%", 1)[0])
             if not ip.is_global:
                 return None
+        return p.geturl()
     except Exception:
         return None
-    return p.geturl()
+
 
 def fetch_public(url):
-    session = requests.Session()
     current = url
-    for _ in range(5):
+    session = requests.Session()
+    for _ in range(6):
         current = safe_public_url(current)
         if not current:
             raise ValueError("Blocked unsafe or non-public URL")
-        response = session.get(
-            current, headers={"User-Agent": USER_AGENT},
-            timeout=TIMEOUT, stream=True, allow_redirects=False
-        )
-        if response.is_redirect or response.is_permanent_redirect:
+        response = session.get(current, headers={"User-Agent": USER_AGENT}, timeout=(8, TIMEOUT),
+                               stream=True, allow_redirects=False)
+        if response.is_redirect or response.is_permanent_redirect or response.status_code in (302, 303, 307, 308):
             location = response.headers.get("Location")
             response.close()
             if not location:
@@ -114,111 +122,301 @@ def fetch_public(url):
             current = urljoin(current, location)
             continue
         response.raise_for_status()
-        content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
         chunks, size = [], 0
-        for chunk in response.iter_content(65536):
-            if not chunk:
-                continue
-            size += len(chunk)
-            if size > MAX_FILE_BYTES:
-                response.close()
-                raise ValueError("File exceeds 3 MB limit")
-            chunks.append(chunk)
-        response.close()
+        try:
+            for chunk in response.iter_content(65536):
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > MAX_FILE_BYTES:
+                    raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MB limit")
+                chunks.append(chunk)
+        finally:
+            response.close()
         return b"".join(chunks), content_type, current
     raise ValueError("Too many redirects")
 
-def local_path(url, host, content_type=""):
-    """Preserve real asset extensions; extensionless URLs use their MIME type."""
+
+def _safe_rel_parts(path):
+    parts = []
+    for part in unquote(path or "/").replace("\\", "/").split("/"):
+        if part in ("", ".", ".."):
+            continue
+        part = re.sub(r'[<>:"|?*\x00-\x1f]', "_", part)
+        if part:
+            parts.append(part[:180])
+    return parts
+
+
+def local_path(url, main_host, content_type=""):
     p = urlparse(url)
-    path = unquote(p.path or "/")
-    if path.endswith("/"):
-        path += "index.html"
-    suffix = Path(path).suffix.lower()
+    parts = _safe_rel_parts(p.path)
+    if not parts or (p.path or "").endswith("/"):
+        parts.append("index.html")
+    suffix = Path(parts[-1]).suffix.lower()
     if not suffix:
         mime = (content_type or "").split(";", 1)[0].strip().lower()
-        guessed = mimetypes.guess_extension(mime) if mime else None
-        # Normalize common MIME aliases to browser-friendly extensions.
-        ext_map = {
-            "text/html": ".html", "application/javascript": ".js",
-            "text/javascript": ".js", "application/x-javascript": ".js",
-            "text/css": ".css", "image/svg+xml": ".svg",
-            "application/json": ".json", "font/woff2": ".woff2",
-        }
-        path += ext_map.get(mime, guessed or ".bin")
-    parts = [x for x in path.split("/") if x not in ("", ".", "..")]
-    if not parts:
-        parts = ["index.html"]
-    rel = Path(*parts)
+        ext_map = {"text/html": ".html", "text/css": ".css", "application/javascript": ".js",
+                   "text/javascript": ".js", "application/x-javascript": ".js",
+                   "image/svg+xml": ".svg", "application/json": ".json", "font/woff2": ".woff2",
+                   "application/xml": ".xml", "text/xml": ".xml"}
+        parts[-1] += ext_map.get(mime, mimetypes.guess_extension(mime) or ".bin")
     if p.query:
-        suffix = re.sub(r"\W+", "_", p.query)[:30]
-        rel = rel.with_name(rel.stem + "_" + suffix + rel.suffix)
-    return Path(clean_name(host)) / rel
+        qtag = re.sub(r"[^\w.-]+", "_", p.query)[:32]
+        stem, ext = os.path.splitext(parts[-1])
+        parts[-1] = f"{stem}_{qtag}{ext}"
+    if p.netloc.lower() != main_host.lower():
+        return Path("_external") / clean_name(p.netloc.lower()) / Path(*parts)
+    return Path(*parts)
+
+
+def _is_css(url, mime):
+    return "css" in mime or urlparse(url).path.lower().endswith(".css")
+
+
+def _is_html(url, mime):
+    return "html" in mime or urlparse(url).path.lower().endswith((".html", ".htm", "/"))
+
+
+def _is_js(url, mime):
+    return ("javascript" in mime or "ecmascript" in mime or
+            urlparse(url).path.lower().endswith((".js", ".mjs", ".cjs")))
+
+
+def _extract_css_refs(text):
+    refs = re.findall(r"url\(\s*(['\"]?)(.*?)\1\s*\)", text, re.I)
+    out = [value.strip() for _, value in refs if value.strip()]
+    out += re.findall(r"@import\s+(?:url\()?\s*['\"]([^'\"]+)['\"]", text, re.I)
+    return out
+
+
+def _extract_js_refs(text):
+    # Static imports, dynamic imports and common runtime asset URL strings.
+    patterns = [
+        r"(?:from\s*|import\s*\()\s*['\"]([^'\"]+)['\"]",
+        r"(?:fetch|new\s+URL)\s*\(\s*['\"]([^'\"]+)['\"]",
+        r"(?:src|href|url)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+    ]
+    found = []
+    for pattern in patterns:
+        found.extend(re.findall(pattern, text))
+    return found
+
+
+def _rewrite_html_refs(text, page_url, url_to_rel):
+    class Rewriter(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.out = []
+        def handle_starttag(self, tag, attrs):
+            rewritten = []
+            for key, value in attrs:
+                if value and key.lower() in ("href", "src", "poster", "data-src", "data-href", "data-url", "action"):
+                    absolute = _canonical_ref(page_url, value)
+                    if absolute in url_to_rel:
+                        value = url_to_rel[absolute]
+                elif value and key.lower() in ("srcset", "data-srcset"):
+                    bits_out = []
+                    for candidate in value.split(","):
+                        bits = candidate.strip().split()
+                        if bits:
+                            absolute = _canonical_ref(page_url, bits[0])
+                            if absolute in url_to_rel:
+                                bits[0] = url_to_rel[absolute]
+                            bits_out.append(" ".join(bits))
+                    value = ", ".join(bits_out)
+                elif value and key.lower() == "style":
+                    value = _rewrite_css(value, page_url, url_to_rel)
+                rewritten.append((key, value))
+            self._emit(tag, rewritten, False)
+        def handle_startendtag(self, tag, attrs):
+            self._emit(tag, attrs, True)
+        def _emit(self, tag, attrs, closed):
+            rendered = "".join((f' {k}="{html_lib.escape(v, quote=True)}"' if v is not None else f" {k}") for k, v in attrs)
+            self.out.append(f"<{tag}{rendered}{' /' if closed else ''}>")
+        def handle_endtag(self, tag): self.out.append(f"</{tag}>")
+        def handle_data(self, data): self.out.append(data)
+        def handle_entityref(self, name): self.out.append(f"&{name};")
+        def handle_charref(self, name): self.out.append(f"&#{name};")
+        def handle_comment(self, data): self.out.append(f"<!--{data}-->")
+    parser = Rewriter()
+    parser.feed(text)
+    return "".join(parser.out)
+
+
+def _canonical_ref(base_url, ref):
+    ref = (ref or "").strip()
+    if not ref or ref.startswith(("#", "data:", "blob:", "javascript:", "mailto:", "tel:", "about:")):
+        return None
+    return safe_public_url(urljoin(base_url, ref))
+
+
+def _rewrite_css(text, page_url, url_to_rel):
+    def replace_url(match):
+        quote, raw = match.group(1), match.group(2).strip()
+        absolute = _canonical_ref(page_url, raw)
+        if absolute in url_to_rel:
+            return f"url({quote}{url_to_rel[absolute]}{quote})"
+        return match.group(0)
+    text = re.sub(r"url\(\s*(['\"]?)(.*?)\1\s*\)", replace_url, text, flags=re.I)
+    def replace_import(match):
+        raw = match.group(2)
+        absolute = _canonical_ref(page_url, raw)
+        return match.group(1) + (url_to_rel[absolute] if absolute in url_to_rel else raw) + match.group(3)
+    text = re.sub(r"(@import\s+['\"])([^'\"]+)(['\"])", replace_import, text, flags=re.I)
+    return text
+
+
+def _rewrite_js_refs(text, page_url, url_to_rel):
+    # Rewrite literal static/dynamic import and common asset URL strings only.
+    def replace_string(match):
+        quote, raw = match.group(1), match.group(2)
+        candidate = raw.strip()
+        if not (candidate.startswith(("./", "../", "/", "http://", "https://", "//")) or
+                re.search(r"\.(?:js|mjs|css|json|wasm|png|jpe?g|svg|webp|woff2?|ttf|otf)(?:[?#]|$)", candidate, re.I)):
+            return match.group(0)
+        absolute = _canonical_ref(page_url, candidate)
+        if absolute in url_to_rel:
+            return quote + url_to_rel[absolute] + quote
+        return match.group(0)
+    return re.sub(r"([\"'])([^\"'\n]+)\1", replace_string, text)
+
 
 def build_zip(start_url, zip_base, work_dir):
-    host = urlparse(start_url).netloc.lower()
+    start_url = safe_public_url(start_url)
+    if not start_url:
+        raise ValueError("Invalid or non-public website URL")
+    main_host = urlparse(start_url).netloc.lower()
     work = Path(work_dir) / (zip_base + "_files")
     zip_path = Path(work_dir) / (zip_base + ".zip")
     work.mkdir(parents=True, exist_ok=True)
 
-    queue, seen, saved = [start_url], set(), []
+    queue = [(start_url, "page")]
+    seen, saved, url_to_file, file_meta = set(), [], {}, {}
     total_bytes = 0
 
+    # robots.txt and sitemap.xml are useful public discovery sources.
+    origin = f"{urlparse(start_url).scheme}://{main_host}"
+    queue.extend([(origin + "/robots.txt", "meta"), (origin + "/sitemap.xml", "sitemap")])
+
     while queue and len(seen) < MAX_FILES and total_bytes < MAX_TOTAL_BYTES:
-        url = queue.pop(0)
-        url = safe_public_url(url)
+        raw_url, kind = queue.pop(0)
+        url = safe_public_url(raw_url)
         if not url or url in seen:
             continue
-        if urlparse(url).netloc.lower() != host:
+        parsed = urlparse(url)
+        same_host = parsed.netloc.lower() == main_host
+        # Crawl pages only on the requested host; external hosts are assets only.
+        if not same_host and kind in ("page", "sitemap", "meta"):
             continue
         seen.add(url)
         try:
-            data, content_type, final_url = fetch_public(url)
-            if not final_url or urlparse(final_url).netloc.lower() != host:
+            data, mime, final_url = fetch_public(url)
+            final_url = safe_public_url(final_url)
+            if not final_url:
+                continue
+            if urlparse(final_url).netloc.lower() != main_host and kind in ("page", "sitemap", "meta"):
                 continue
             if total_bytes + len(data) > MAX_TOTAL_BYTES:
-                break
-            target = work / local_path(url, host, content_type)
+                continue
+            target_rel = local_path(final_url, main_host, mime)
+            target = work / target_rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             saved.append(target)
             total_bytes += len(data)
+            url_to_file[final_url] = target
+            url_to_file[url] = target  # retain original URL too when a redirect occurred
+            file_meta[final_url] = (mime, kind)
+            file_meta[url] = (mime, kind)
 
-            if "html" in content_type or urlparse(url).path.lower().endswith((".html", ".htm", "/")):
+            text = data.decode("utf-8-sig", errors="replace") if (_is_html(final_url, mime) or _is_css(final_url, mime) or _is_js(final_url, mime) or "xml" in mime or final_url.endswith("robots.txt")) else ""
+            if _is_html(final_url, mime):
                 parser = LinkParser()
-                parser.feed(data.decode("utf-8", errors="replace"))
-                for link in parser.links:
-                    absolute = safe_public_url(urljoin(url, link))
-                    if absolute and urlparse(absolute).netloc.lower() == host and absolute not in seen:
-                        queue.append(absolute)
-
-            if "css" in content_type or urlparse(url).path.lower().endswith(".css"):
-                css = data.decode("utf-8", errors="replace")
-                refs = re.findall(r"""url\(\s*['"]?([^'")]+)""", css, flags=re.I)
-                refs += re.findall(r"""@import\s+['"]([^'"]+)""", css, flags=re.I)
-                for ref in refs:
-                    ref = ref.strip()
-                    if ref.startswith(("data:", "javascript:", "#")):
-                        continue
-                    absolute = safe_public_url(urljoin(url, ref))
-                    if absolute and urlparse(absolute).netloc.lower() == host and absolute not in seen:
-                        queue.append(absolute)
-        except Exception:
-            continue
-        time.sleep(0.03)
+                parser.feed(text)
+                for ref in parser.links:
+                    absolute = _canonical_ref(final_url, ref)
+                    if absolute and absolute not in seen:
+                        is_same = urlparse(absolute).netloc.lower() == main_host
+                        # HTML navigation stays same-host; referenced assets may be CDN.
+                        path = urlparse(absolute).path.lower()
+                        looks_asset = bool(Path(path).suffix) or any(x in ref.lower() for x in (".js", ".css", ".woff", ".png", ".jpg", ".svg", ".webp", ".ico"))
+                        if is_same:
+                            queue.append((absolute, "page"))
+                        elif looks_asset:
+                            queue.append((absolute, "asset"))
+                # Inline style blocks can reference fonts/images; script URLs are scanned separately.
+                for css_block in re.findall(r"<style\b[^>]*>(.*?)</style\s*>", text, re.I | re.S):
+                    for ref in _extract_css_refs(css_block):
+                        absolute = _canonical_ref(final_url, ref)
+                        if absolute and absolute not in seen:
+                            queue.append((absolute, "asset"))
+            elif _is_css(final_url, mime):
+                for ref in _extract_css_refs(text):
+                    absolute = _canonical_ref(final_url, ref)
+                    if absolute and absolute not in seen:
+                        queue.append((absolute, "asset"))
+            elif _is_js(final_url, mime):
+                for ref in _extract_js_refs(text):
+                    absolute = _canonical_ref(final_url, ref)
+                    if absolute and absolute not in seen:
+                        # Relative JS imports and chunks may be extensionless; allow them.
+                        queue.append((absolute, "asset"))
+            elif kind == "sitemap" or "xml" in mime:
+                for loc in re.findall(r"<loc>\s*(.*?)\s*</loc>", text, re.I | re.S):
+                    absolute = _canonical_ref(final_url, html_lib.unescape(loc))
+                    if absolute and urlparse(absolute).netloc.lower() == main_host and absolute not in seen:
+                        queue.append((absolute, "page"))
+            elif kind == "meta" and final_url.endswith("robots.txt"):
+                for sitemap in re.findall(r"(?im)^\s*Sitemap:\s*(\S+)", text):
+                    absolute = _canonical_ref(final_url, sitemap)
+                    if absolute and urlparse(absolute).netloc.lower() == main_host:
+                        queue.append((absolute, "sitemap"))
+        except Exception as exc:
+            # A failed optional CDN asset should not abort the entire backup.
+            print(f"Backup skipped {url}: {exc}")
+        time.sleep(0.02)
 
     if not saved:
         raise RuntimeError("No public files could be downloaded. The site may block requests.")
 
+    # Rewrite downloaded HTML/CSS references to their corresponding local files.
+    for source_url, target in url_to_file.items():
+        mime, _ = file_meta[source_url]
+        if not (_is_html(source_url, mime) or _is_css(source_url, mime) or _is_js(source_url, mime)):
+            continue
+        try:
+            content = target.read_text("utf-8", errors="replace")
+            replacements = {}
+            for asset_url, asset_file in url_to_file.items():
+                # Relative path from the current saved file to the downloaded asset.
+                rel = os.path.relpath(asset_file, target.parent).replace(os.sep, "/")
+                replacements[asset_url] = rel if rel.startswith(".") else "./" + rel
+            if _is_html(source_url, mime):
+                content = _rewrite_html_refs(content, source_url, replacements)
+            elif _is_css(source_url, mime):
+                content = _rewrite_css(content, source_url, replacements)
+            else:
+                content = _rewrite_js_refs(content, source_url, replacements)
+            target.write_text(content, encoding="utf-8")
+        except Exception as exc:
+            print(f"Reference rewrite skipped for {source_url}: {exc}")
+
     readme = work / "MATRIX_MODS_INFO.txt"
-    readme.write_text(f"{BRAND}\nWEBSITE TO ZIP BACKUP\n\nSource: {start_url}\nFiles: {len(saved)}\n", encoding="utf-8")
-    
+    readme.write_text(
+        f"{BRAND}\nWEBSITE TO ZIP BACKUP\n\nSource: {start_url}\n"
+        f"Files downloaded: {len(saved)}\nTotal downloaded: {total_bytes} bytes\n"
+        "Includes discoverable same-domain pages and referenced public CDN assets.\n"
+        "Private, login-protected, server-side and browser-generated resources may not be accessible.\n",
+        encoding="utf-8"
+    )
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for file in work.rglob("*"):
             if file.is_file():
                 zf.write(file, file.relative_to(work))
     if zip_path.stat().st_size > MAX_ZIP_BYTES:
-        raise RuntimeError("ZIP is too large for Telegram (45 MB limit).")
+        raise RuntimeError("ZIP is too large for Telegram (45 MB limit). Reduce site size or raise the Telegram delivery limit.")
     return zip_path, len(saved)
 
 
